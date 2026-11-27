@@ -1,5 +1,6 @@
 package katworks.twitter;
 
+import dev.seeight.twitterscraper.TwitterApi;
 import dev.seeight.twitterscraper.config.timeline.ConfigTweetDetail;
 import dev.seeight.twitterscraper.config.user.ConfigUserByRestId;
 import dev.seeight.twitterscraper.config.user.ConfigUserByScreenName;
@@ -23,7 +24,6 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.regex.Pattern;
 
 import static katworks.Main.*;
@@ -38,10 +38,11 @@ public class TwitterScraper {
      * Scrapes a user's media timeline using their account object as the lookup.
      * Scrapes all media if lastScrapedId is null.
      * @param account The TwitterAccount to scrape.
+     * @param scraper     The scraper account to use.
      * @return The number of new posts archived.
      */
-    public static int scrapeByAccount(TwitterAccount account) {
-        return executeScrape(account, null, null, true);
+    public static int scrapeByAccount(TwitterAccount account, TwitterApi scraper) {
+        return executeScrape(account, scraper, null, null, true);
     }
 
     /**
@@ -53,13 +54,13 @@ public class TwitterScraper {
      */
     public static int scrapeFromPostId(TwitterAccount account, String startPostId, String stopPostId) {
         account.lastScrapedId = null; // force set to null to not stop immediately
-        return executeScrape(account, startPostId, stopPostId, false);
+        return executeScrape(account, api, startPostId, stopPostId, false);
     }
 
     /**
      * Unified underlying loop for scraping timelines. Handles pagination, cursors, and constraints.
      */
-    private static int executeScrape(TwitterAccount account, String startPostId, String stopPostId, boolean useAccountStopId) {
+    private static int executeScrape(TwitterAccount account, TwitterApi scraper, String startPostId, String stopPostId, boolean useAccountStopId) {
         int archivedCount = 0;
         String newestPostIdFound = null;
         boolean stopReached = false;
@@ -88,7 +89,7 @@ public class TwitterScraper {
             do {
                 ConfigUserMedia mediaScrape = new ConfigUserMedia(account.twitterId, cursor); //scrape the media page. default is with no cursor (newest posts). later requests will use the cursor to continue "scrolling" downward.
                 mediaScrape.count = 4096; //set to 999 because default value is 20. not sure if this actually does anything of note. testing 4096
-                UserMedia userMedia = api.scrap(mediaScrape, CLIENT);
+                UserMedia userMedia = scraper.scrap(mediaScrape, CLIENT);
 
                 JSONObject mediaJson = new JSONObject(JsonUtil.toJson(userMedia)); //JsonUtil is something from java-twitter-scraper, it returns the result as a string.
                 JSONArray instructionsArray = mediaJson.optJSONArray("instructions");

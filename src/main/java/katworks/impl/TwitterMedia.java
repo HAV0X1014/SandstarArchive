@@ -41,9 +41,4 @@ public class TwitterMedia {
     public TwitterMedia() {
 
     }
-
-    public String getUrlPath() {
-        // Strip the root archive path and replace with /images
-        return localPath.replace(config.imageDownloadPath, "/images").replace("\\", "/");
-    }
 }

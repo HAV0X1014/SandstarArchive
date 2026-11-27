@@ -10,13 +10,13 @@ import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
-import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.utils.FileUpload;
 
 import java.io.File;
 import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -34,7 +34,7 @@ public class SlashCommandHandler extends ListenerAdapter {
         if (!interaction.getMember().getRoles().contains(allowedRole)) return; //if the member does not have the role, do not process
         switch (interaction.getName()) {
             case "ping": {
-                interaction.reply("The bot is up and has been running since: " + startTime).queue();
+                interaction.reply("The bot is up and has been running since: " + startTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd hh:mm:ss a"))).queue();
                 break;
             }
             case "addaccount": {

@@ -1,5 +1,6 @@
 package katworks.util;
 
+import dev.seeight.twitterscraper.TwitterApi;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -8,25 +9,29 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 
+import static katworks.Main.scrapeAccounts;
+
 public class Config {
-    public ArrayList<String> contentRatings = new ArrayList<>(); //array of possible content ratings for posts. (kf, nonkf, rejected)
-    public ArrayList<String> safetyRatings = new ArrayList<>(); //array of possible safety ratings for posts and accounts. (safe, nsfw, nsfl)
-    public int checkIntervalHours; //how often to run the download loop in hours.
+    public boolean scrapingEnabled;
+    public ArrayList<String> contentRatings = new ArrayList<>(); ///array of possible content ratings for posts. (kf, nonkf, rejected)
+    public ArrayList<String> safetyRatings = new ArrayList<>(); ///array of possible safety ratings for posts and accounts. (safe, nsfw, nsfl)
+    public int checkIntervalHours; ///how often to run the download loop in hours.
 
-    public String databasePath; //path to the .db file of the database.
-    public String imageDownloadPath; //path to the root of where images will be downloaded.
+    public String databasePath; ///path to the .db file of the database.
+    public String imageDownloadPath; ///path to the root of where images will be downloaded.
 
-    public boolean discordEnabled; //if the Discord bot frontend should be enabled.
-    public String botToken; //the discord bot token.
-    public String serverID; //the ID of the server we are using as our frontend.
-    public ArrayList<String> channelsForSafetyRatings = new ArrayList<>(); //the corresponding channelIDs for each of the contentRatings.
-    public String rejectedChannel; //the channel ID for rejected images.
-    public String statusChannel; //the channel ID to send status updates and errors to.
-    public String accountsChannel; //the channel ID for account threads
-    public String allowedUsersRoleID; //the ID of the role that allows users to make changes.
+    public boolean discordEnabled; ///if the Discord bot frontend should be enabled.
+    public String botToken; ///the discord bot token.
+    public String serverID; ///the ID of the server we are using as our frontend.
+    public ArrayList<String> channelsForSafetyRatings = new ArrayList<>(); ///the corresponding channelIDs for each of the contentRatings.
+    public String rejectedChannel; ///the channel ID for rejected images.
+    public String statusChannel; ///the channel ID to send status updates and errors to.
+    public String accountsChannel; ///the channel ID for account threads
+    public String allowedUsersRoleID; ///the ID of the role that allows users to make changes.
 
-    public boolean webEnabled; //if the website/API should be enabled
-    public int port; //the port the web server should serve on
+    public boolean webEnabled; ///if the website/API should be enabled
+    public int port; ///the port the web server should serve on
+
     /**
      * Creates a config with defaults for the user to edit and set as they want.
      */
@@ -34,9 +39,10 @@ public class Config {
         JSONObject configRoot = new JSONObject();
 
         JSONObject archiveConfig = new JSONObject();
+        archiveConfig.put("ScrapingEnabled",true);
         archiveConfig.put("ContentRatings", new JSONArray().put("KF").put("NonKF").put("Rejected"));
         archiveConfig.put("SafetyRatings", new JSONArray().put("Safe").put("NSFW").put("NSFL"));
-        archiveConfig.put("CheckIntervalHours",3);
+        archiveConfig.put("CheckIntervalHours",2);
 
         JSONObject databaseConfig = new JSONObject();
         databaseConfig.put("DatabasePath","archive.db");
@@ -56,10 +62,21 @@ public class Config {
         webConfig.put("Enabled",true);
         webConfig.put("Port",7070);
 
+        JSONArray scrapersConfig = new JSONArray();
+        JSONObject exampleConfig = new JSONObject();
+        exampleConfig.put("AccountNumber", 0);
+        exampleConfig.put("AccountName","put the name of the account here (this is just for organization). accountNumber is used for scraper priority, with 0 being the account used for manual scrapes.");
+        exampleConfig.put("bearerAuthorization","Bearer [token goes here. it needs \"Bearer \" in front of it.]");
+        exampleConfig.put("cookie","this usually has twid= and other things attached to it");
+        exampleConfig.put("userAgent","just copy your browser's user agent");
+        exampleConfig.put("csrfToken","you can find all of this by using inspect element, network, and refreshing to see what comes in");
+        scrapersConfig.put(exampleConfig);
+
         configRoot.put("Archive",archiveConfig);
         configRoot.put("Database",databaseConfig);
         configRoot.put("Discord",discordConfig);
         configRoot.put("Web",webConfig);
+        configRoot.put("Scrapers",scrapersConfig);
 
         WriteFile.write("config.json",configRoot.toString(1));
     }
@@ -75,6 +92,7 @@ public class Config {
         JSONObject databaseConfig = configRoot.getJSONObject("Database");
         JSONObject discordConfig = configRoot.getJSONObject("Discord");
         JSONObject webConfig = configRoot.getJSONObject("Web");
+        JSONArray xAccounts = configRoot.getJSONArray("Scrapers");
         //archive-wide config
         for (int c = 0; c < archiveConfig.getJSONArray("ContentRatings").length(); c++) {
             config.contentRatings.add(archiveConfig.getJSONArray("ContentRatings").getString(c));
@@ -85,6 +103,7 @@ public class Config {
         config.contentRatings.add("Waiting"); //Waiting is a special rating that is used in case no rating has been assigned yet. It is basically "null."
         config.safetyRatings.add("Waiting");
         config.checkIntervalHours = archiveConfig.getInt("CheckIntervalHours");
+        config.scrapingEnabled = archiveConfig.getBoolean("ScrapingEnabled");
         //database config
         config.databasePath = databaseConfig.getString("DatabasePath");
         config.imageDownloadPath = databaseConfig.getString("ImageDownloadPath");
@@ -102,21 +121,20 @@ public class Config {
         //web config
         config.webEnabled = webConfig.getBoolean("Enabled");
         config.port = webConfig.getInt("Port");
+        //x accounts
+        for (int i = 0; i < xAccounts.length(); i++) {
+            JSONObject accountEntry = xAccounts.getJSONObject(i);
+            TwitterApi account = TwitterApi.newTwitterApi();
+            account.bearerAuthorization = accountEntry.getString("bearerAuthorization");
+            account.cookie = accountEntry.getString("cookie");
+            account.userAgent = accountEntry.getString("userAgent");
+            account.csrfToken = accountEntry.getString("csrfToken");
+            //accounts are started in main.
+            //add account with account number as the index
+            scrapeAccounts.add(accountEntry.getInt("AccountNumber"), account);
+        }
 
         return config;
-    }
-
-    /**
-     * Creates an account.json for the user to input their twitter info into.
-     */
-    public static void createAccount() {
-        JSONObject accountRoot = new JSONObject();
-        accountRoot.put("bearerAuthorization","Bearer [token goes here. it needs \"Bearer \" in front of it.");
-        accountRoot.put("cookie","this usually has twid= and other things attached to it");
-        accountRoot.put("userAgent","just copy your browser's user agent");
-        accountRoot.put("csrfToken","you can find all of this by using inspect element, network, and refreshing to see what comes in");
-
-        WriteFile.write("account.json",accountRoot.toString(1));
     }
 
     /**

@@ -25,6 +25,7 @@ public class DiscordNotificationService {
         // 1. Prepare Files for the Thread (The "Source of Truth" upload)
         List<FileUpload> uploads = new ArrayList<>();
         for (TwitterMedia media : post.media) {
+            if (uploads.size() >= 6) break; //prevent more than 6 media being uploaded to discord at a time (increase later?)
             File file = new File(media.localPath);
             if (file.exists()) {
                 uploads.add(FileUpload.fromData(file, file.getName()));
@@ -36,7 +37,7 @@ public class DiscordNotificationService {
         artistThreadCache.getThread(Long.parseLong(account.discordThreadId), thread -> {
             EmbedBuilder threadEmbed = new EmbedBuilder()
                     .setAuthor(account.screenName, originalUrl)
-                    .setDescription(post.postText)
+                    .setDescription(post.media.size() > 6 ? post.postText + "\n\n-# _Truncated to 6 media_" : post.postText)
                     .addField("Content Rating", "Waiting", true)
                     .addField("Safety Rating", "Waiting", true)
                     .setTimestamp(Instant.ofEpochMilli(post.postDate * 1000L));
@@ -109,7 +110,7 @@ public class DiscordNotificationService {
                 //only the first embed gets the text/metadata
                 if (i == 0) {
                     eb.setAuthor(account.screenName, sharedUrl);
-                    eb.setDescription(post.postText);
+                    eb.setDescription(post.media.size() > 6 ? post.postText + "\n\n-# _Truncated to 6 media_" : post.postText);
                     eb.addField("Content Rating", "Waiting", true);
                     eb.addField("Safety Rating", "Waiting", true);
                     eb.setTimestamp(Instant.ofEpochMilli(post.postDate * 1000L));

@@ -36,11 +36,11 @@ public class DiscordMain {
             registerCommands();
 
             self = jda.getSelfUser().getId();
-            System.out.println("Logged in as " + jda.getSelfUser().getName());
+            System.out.println("Logged into Discord as " + jda.getSelfUser().getName());
             statusChannel = jda.getTextChannelById(config.statusChannel);
             SendStatusMessage.sendMessage("Online.");
             //for each safety rating, get the corresponding channel in the config, then the actual discord channel, then put it in the map
-            for (int i = 0; i < config.safetyRatings.size() - 1; i++) { //org.json needs a minus one on the size because... of course it does.
+            for (int i = 0; i < config.safetyRatings.size() - 1; i++) { //minus one to exclude the "Waiting" rating
                 feedSafetyChannelMap.put(config.safetyRatings.get(i),jda.getTextChannelById(config.channelsForSafetyRatings.get(i)));
             }
             rejectedChannel = jda.getTextChannelById(config.rejectedChannel);

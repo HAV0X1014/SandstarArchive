@@ -1,1513 +1,1192 @@
+const POST_LIMIT = 24;
+const ADMIN_LIMIT = 10;
+
 const app = document.getElementById('app');
 const authSection = document.getElementById('authSection');
-const LIMIT = 24;
-let isLoading = false;
 const searchBar = document.getElementById('searchBar');
 const searchResults = document.getElementById('searchResults');
+const filterDropdown = document.getElementById('filterDropdown');
 const imageSearchInput = document.getElementById('imageSearchInput');
-let searchTimeout;
+const authModal = document.getElementById('authModal');
+const loginForm = document.getElementById('loginForm');
+const registerForm = document.getElementById('registerForm');
 
-// --- STATE MANAGEMENT & CACHING ---
-let currentUrlKey = window.location.pathname + window.location.search;
-let pageCache = {};
-let accountCache = {};
-let validRatings = { content: [], safety: [] };
-
-let selectedFilters = {
-    content: [],
-    safety: [],
-    sort: 'newest'
+const state = {
+    user: { loggedIn: false, id: null, username: null, role: 'Read' },
+    ratings: { content: [], safety: [] },
+    filters: { content: [], safety: [], sort: 'newest' },
+    pageCache: {},
+    accountCache: {},
+    urlKey: location.pathname + location.search,
+    loading: false,
+    searchTimer: null
 };
 
-function saveScrollState() {
-    if (!pageCache[currentUrlKey]) pageCache[currentUrlKey] = {};
-    pageCache[currentUrlKey].scrollY = window.scrollY;
+const canWrite = () => state.user.role === 'Write' || state.user.role === 'Execute';
+const canExecute = () => state.user.role === 'Execute';
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+
+const filenameOf = (path) => String(path || '').split(/[\\/]/).pop();
+const mediaSrc = (m) => `/images/${encodeURIComponent(m.contentRating)}/${encodeURIComponent(m.safetyRating)}/${encodeURIComponent(filenameOf(m.localPath))}`;
+const thumbSrc = (m) => `/api/media/${encodeURIComponent(m.id)}/thumbnail`;
+
+async function api(url, { method = 'GET', body, raw } = {}) {
+    const opts = { method, headers: {} };
+    if (body !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+    } else if (raw) {
+        opts.body = raw;
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.message || `Request failed (${res.status})`);
+    return data;
 }
 
-// --- AUTH LOGIC (RBAC) ---
-let currentUser = {
-    loggedIn: false,
-    username: null,
-    role: 'Read'
-};
+// --- NAVIGATION & CACHING ---
 
-function canWrite() {
-    return currentUser.role === 'Write' || currentUser.role === 'Execute';
+function saveScroll() {
+    (state.pageCache[state.urlKey] ||= {}).scrollY = window.scrollY;
 }
 
-function canExecute() {
-    return currentUser.role === 'Execute';
+function navigateTo(url) {
+    saveScroll();
+    history.pushState({}, '', url);
+    state.urlKey = location.pathname + location.search;
+    router();
 }
+
+function isPlainClick(e) {
+    return e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+}
+
+// --- AUTH ---
 
 function renderAuth() {
-    if (currentUser.loggedIn) {
-        let adminBtn = canExecute() ? `<button class="btn btn-primary" onclick="navigateTo('/admin')">Admin</button>` : '';
-        authSection.innerHTML = `
-            ${adminBtn}
-            <a href="javascript:void(0)" onclick="navigateTo('/me')" style="margin: 0 10px; font-size: 0.85rem; color: var(--text-secondary); text-decoration: none; font-weight: bold;">${currentUser.username}</a>
-            <button class="btn" onclick="logout()" style="background: #a31; color: white; border-color: #611;">Logout</button>
-        `;
-    } else {
-        authSection.innerHTML = `<button class="btn btn-primary" onclick="openAuthModal('login')">Log In / Sign Up</button>`;
+    if (!state.user.loggedIn) {
+        authSection.innerHTML = `<button type="button" class="btn btn-primary" id="openAuthBtn">Log In / Sign Up</button>`;
+        return;
     }
+    authSection.innerHTML = `
+        ${canExecute() ? `<button type="button" class="btn btn-primary" data-nav="/admin">Admin</button>` : ''}
+        <a href="/me" data-nav="/me" style="font-size:0.85rem;color:var(--secondary);font-weight:700;">${esc(state.user.username)}</a>
+        <button type="button" class="btn btn-danger" id="logoutBtn">Logout</button>
+    `;
 }
 
-// --- MODAL LOGIC ---
-function openAuthModal(mode) {
-    document.getElementById('authModal').classList.remove('hidden');
-    toggleAuthMode(mode);
+function openAuthModal(mode = 'login') {
+    authModal.classList.remove('hidden');
+    loginForm.classList.toggle('hidden', mode !== 'login');
+    registerForm.classList.toggle('hidden', mode === 'login');
 }
 
 function closeAuthModal() {
-    document.getElementById('authModal').classList.add('hidden');
+    authModal.classList.add('hidden');
 }
 
-function toggleAuthMode(mode) {
-    if (mode === 'login') {
-        document.getElementById('loginFormContainer').classList.remove('hidden');
-        document.getElementById('registerFormContainer').classList.add('hidden');
-    } else {
-        document.getElementById('loginFormContainer').classList.add('hidden');
-        document.getElementById('registerFormContainer').classList.remove('hidden');
+loginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+        await api('/api/login', {
+            method: 'POST',
+            body: {
+                identifier: document.getElementById('loginIdentifier').value.trim(),
+                password: document.getElementById('loginPassword').value
+            }
+        });
+        location.reload();
+    } catch (err) {
+        alert(err.message);
     }
-}
+});
 
-async function submitLogin() {
-    const identifier = document.getElementById('loginIdentifier').value;
-    const password = document.getElementById('loginPassword').value;
-
-    if (!identifier || !password) return alert("Please fill in all fields.");
-
-    const res = await fetch('/api/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier, password })
-    });
-
-    const data = await res.json();
-    if (data.success) {
-        currentUser = { loggedIn: true, username: data.username, role: data.role };
-        closeAuthModal();
-        location.reload(); // Reload to refresh permissions across the UI
-    } else {
-        alert(data.error || "Login failed");
-    }
-}
-
-async function submitRegister() {
-    const username = document.getElementById('regUsername').value;
-    const email = document.getElementById('regEmail').value;
+registerForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = document.getElementById('regUsername').value.trim();
+    const email = document.getElementById('regEmail').value.trim();
     const password = document.getElementById('regPassword').value;
-    const inviteKey = document.getElementById('regInvite').value;
+    const inviteKey = document.getElementById('regInvite').value.trim();
 
-    // UPDATE: Now checks for inviteKey!
-    if (!username || !password || password.length < 6 || !inviteKey) {
-        return alert("Username, Password (min 6 chars), and Invite Key are required.");
+    if (!username || password.length < 6 || !inviteKey) {
+        return alert('Username, Password (min 6 chars), and Invite Key are required.');
     }
 
-    const payload = { username, password, inviteKey };
-    if (email) payload.email = email;
-
-    const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-    });
-
-    const data = await res.json();
-    if (data.success) {
-        alert("Registration successful! You can now log in.");
-        toggleAuthMode('login');
+    try {
+        await api('/api/auth/register', {
+            method: 'POST',
+            body: email ? { username, email, password, inviteKey } : { username, password, inviteKey }
+        });
+        alert('Registration successful! You can now log in.');
+        openAuthModal('login');
         document.getElementById('loginIdentifier').value = username;
         document.getElementById('loginPassword').value = '';
-    } else {
-        alert(data.error || "Registration failed");
+    } catch (err) {
+        alert(err.message);
+    }
+});
+
+// --- RATING HELPERS ---
+
+function ratingOptions(type, current) {
+    const list = (type === 'Content' ? state.ratings.content : state.ratings.safety).filter((x) => x !== 'Waiting');
+    if (current === 'Waiting' && !list.includes('Waiting')) list.unshift('Waiting');
+    return list.map((o) => `<option value="${esc(o)}" ${current === o ? 'selected' : ''}>${esc(o)}</option>`).join('');
+}
+
+function ratingControls(id, targetType, content, safety, compact = false) {
+    if (!canWrite()) {
+        return compact
+            ? `<span>${esc(content)} / ${esc(safety)}</span>`
+            : `<div class="controls">Content: ${esc(content)} &nbsp; Safety: ${esc(safety)}</div>`;
+    }
+    const cls = compact ? 'compact-select' : 'compact-select';
+    const contentSel = `<select class="${cls} rating-select" data-id="${esc(id)}" data-target="${targetType}" data-kind="Content">${ratingOptions('Content', content)}</select>`;
+    const safetySel = `<select class="${cls} rating-select" data-id="${esc(id)}" data-target="${targetType}" data-kind="Safety">${ratingOptions('Safety', safety)}</select>`;
+    return compact
+        ? `${contentSel}${safetySel}`
+        : `<div class="controls">Content: ${contentSel} Safety: ${safetySel}</div>`;
+}
+
+async function updateRating(id, targetType, ratingType, value) {
+    const endpoint = targetType === 'post' ? `/api/posts/${id}` : `/api/media/${id}`;
+    const body = ratingType === 'Content' ? { contentRating: value } : { safetyRating: value };
+
+    try {
+        await api(endpoint, { method: 'PATCH', body });
+        Object.values(state.pageCache).forEach((entry) => {
+            entry.posts?.forEach((p) => {
+                if (targetType === 'post' && String(p.postId) === String(id)) {
+                    Object.assign(p, body);
+                } else if (targetType === 'media') {
+                    p.media?.forEach((m) => {
+                        if (String(m.id) === String(id)) Object.assign(m, body);
+                    });
+                }
+            });
+        });
+    } catch (err) {
+        alert(`Failed to update rating: ${err.message}`);
     }
 }
 
-async function logout() {
-    await fetch('/api/logout', { method: 'POST' });
-    currentUser = { loggedIn: false, username: null, role: 'Read' };
-    navigateTo('/');
-    location.reload();
+// --- FILTERS ---
+
+function renderFilterMenu() {
+    const checkboxGroup = (title, items, cls, selected) => `
+        <div class="filter-group">
+            <h4>${title}</h4>
+            <small class="filter-hint">Leave all unchecked for ANY</small>
+            ${items.map((r) => `
+                <label class="filter-label">
+                    <input type="checkbox" class="${cls}" value="${esc(r)}" ${selected.includes(r) ? 'checked' : ''}>
+                    ${esc(r)}
+                </label>
+            `).join('')}
+        </div>`;
+
+    filterDropdown.innerHTML = `
+        <div class="filter-group">
+            <h4>Sort By</h4>
+            <select id="sortSelect">
+                <option value="newest" ${state.filters.sort === 'newest' ? 'selected' : ''}>Newest First</option>
+                <option value="oldest" ${state.filters.sort === 'oldest' ? 'selected' : ''}>Oldest First</option>
+                <option value="random" ${state.filters.sort === 'random' ? 'selected' : ''}>Randomize</option>
+            </select>
+        </div>
+        ${checkboxGroup('Content Ratings', state.ratings.content, 'content-filter', state.filters.content)}
+        ${checkboxGroup('Safety Ratings', state.ratings.safety, 'safety-filter', state.filters.safety)}
+        <button type="button" class="btn btn-primary btn-block" id="applyFiltersBtn">Apply Filters</button>
+    `;
 }
 
 // --- ROUTER ---
+
 function router() {
-    const path = window.location.pathname;
-    const urlParams = new URLSearchParams(window.location.search);
-    const page = parseInt(urlParams.get('page')) || 1;
+    const parts = location.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+    const page = Math.max(1, parseInt(new URLSearchParams(location.search).get('page'), 10) || 1);
 
-    app.innerHTML = '';
-
-    if (path === '/' || path === '/index.html') {
-        renderGlobalFeed(page);
-    } else if (path === '/artists') {
-        renderAllArtistsView();
-        window.scrollTo(0, 0);
-    } else if (path === '/admin') {
-        renderAdminView();
-        window.scrollTo(0, 0);
-    } else if (path === '/admin/keys') {
-        renderAdminKeysView(page);
-        window.scrollTo(0, 0);
-    } else if (path === '/admin/users') {
-        renderAdminUsersView(page);
-        window.scrollTo(0, 0);
-    } else if (path === '/me') {
-        renderProfileView();
-        window.scrollTo(0, 0);
-    } else if (path.startsWith('/artist/')) {
-        renderArtistView(path.split('/')[2]);
-        window.scrollTo(0, 0);
-    } else if (path.startsWith('/account/')) {
-        renderAccountView(path.split('/')[2], page);
-    } else if (path.startsWith('/post/')) {
-        renderPostDetail(path.split('/')[2]);
-        window.scrollTo(0, 0);
-    } else if (path.startsWith('/media/')) {
-        renderMediaDetail(path.split('/')[2]);
-        window.scrollTo(0, 0);
-
-    } else {
-        renderGlobalFeed(page);
+    if (parts.length === 0 || (parts.length === 1 && parts[0] === 'index.html')) {
+        return renderFeedView(null, page);
     }
+    if (parts[0] === 'artists') return renderAllArtistsView();
+    if (parts[0] === 'artist' && parts[1]) return renderArtistView(parts[1]);
+    if (parts[0] === 'account' && parts[1]) return renderAccountView(parts[1], page);
+    if (parts[0] === 'post' && parts[1]) return renderPostDetail(parts[1]);
+    if (parts[0] === 'media' && parts[1]) return renderMediaDetail(parts[1]);
+    if (parts[0] === 'me') return renderProfileView();
+    if (parts[0] === 'admin') {
+        if (parts[1] === 'keys') return renderAdminKeysView(page);
+        if (parts[1] === 'users') return renderAdminUsersView(page);
+        return renderAdminView();
+    }
+    return renderFeedView(null, page);
 }
 
-// --- VIEWS ---
+// --- FEED & GALLERY ---
 
-async function renderGlobalFeed(page) {
+async function renderFeedView(twitterId, page) {
     app.innerHTML = `
-        <div class="page-container">
-            <h1>Global Feed</h1>
-        </div>
+        <div class="page-container"><h1>Global Feed</h1></div>
         <div id="gallery" class="gallery"></div>
         <div id="pagination" class="pagination"></div>
     `;
-    loadPage(null, page);
+    await loadPostsPage(null, page);
 }
 
-function renderAdminView() {
-    if (!canExecute()) {
-        navigateTo('/');
+async function loadPostsPage(twitterId, pageNum) {
+    if (state.loading) return;
+    const key = location.pathname + location.search;
+    const cached = state.pageCache[key];
+
+    if (cached?.posts) {
+        renderPosts(cached.posts, pageNum, twitterId);
+        window.scrollTo(0, cached.scrollY || 0);
         return;
     }
 
-    const cards = [
-        {
-            task: "add account new create",
-            title: "Add Account",
-            html: `
-                <input type="text" id="addAccHandle" class="input-textarea admin-input" placeholder="Twitter Handle (no @)">
-                <input type="text" id="addAccArtist" class="input-textarea admin-input" placeholder="Artist Name">
-                <label class="admin-label"><input type="checkbox" id="addAccDownload" checked> Enable Downloads</label>
-                <select id="addAccSafety" class="admin-input"><option value="" disabled selected>Safety Rating</option>${generateOptionsHtml('Safety', 'Safe')}</select>
-                <button class="btn btn-primary" onclick="adminRequest('POST', '/api/accounts', { handle: document.getElementById('addAccHandle').value, artist: document.getElementById('addAccArtist').value, download: document.getElementById('addAccDownload').checked, safety: document.getElementById('addAccSafety').value })">Submit</button>
-            `
-        },
-        {
-            task: "edit update modify account",
-            title: "Edit Account",
-            html: `
-                <input type="text" id="editAccHandle" class="input-textarea admin-input" placeholder="Target Twitter Handle (Req)">
-                <input type="text" id="editAccDisplay" class="input-textarea admin-input" placeholder="New Display Name">
-                <select id="editAccStatus" class="admin-input"><option value="">-- No Change (Account Status) --</option><option value="Active">Active</option><option value="Deleted">Deleted</option><option value="Suspended">Suspended</option></select>
-                <select id="editAccProtected" class="admin-input"><option value="">-- No Change (Protected) --</option><option value="true">True</option><option value="false">False</option></select>
-                <select id="editAccDownload" class="admin-input"><option value="">-- No Change (Download) --</option><option value="true">True</option><option value="false">False</option></select>
-                <select id="editAccSafety" class="admin-input"><option value="">-- No Change (Safety) --</option>${generateOptionsHtml('Safety', '')}</select>
-                <button class="btn btn-primary" onclick="submitEditAccount()">Submit</button>
-            `
-        },
-        {
-            task: "delete remove account",
-            title: "Delete Account",
-            html: `
-                <input type="text" id="delAccHandle" class="input-textarea admin-input" placeholder="Twitter Handle">
-                <button class="btn btn-primary" onclick="adminRequest('DELETE', '/api/accounts/' + document.getElementById('delAccHandle').value, null)">Submit</button>
-            `
-        },
-        {
-            task: "add new alias name",
-            title: "Add Alias",
-            html: `
-                <input type="text" id="aliasArtist" class="input-textarea admin-input" placeholder="Existing Artist Name">
-                <input type="text" id="aliasName" class="input-textarea admin-input" placeholder="New Alias Name">
-                <select id="aliasSafety" class="admin-input">${generateOptionsHtml('Safety', 'Safe')}</select>
-                <button class="btn btn-primary" onclick="adminRequest('POST', '/api/artists/' + document.getElementById('aliasArtist').value + '/aliases', { aliasName: document.getElementById('aliasName').value, safetyRating: document.getElementById('aliasSafety').value })">Submit</button>
-            `
-        },
-        {
-            task: "edit update modify artist description text",
-            title: "Edit Artist Description",
-            html: `
-                <input type="text" id="descArtist" class="input-textarea admin-input" placeholder="Artist Name">
-                <textarea id="descText" class="input-textarea admin-input" rows="3" placeholder="New Description"></textarea>
-                <button class="btn btn-primary" onclick="adminRequest('PATCH', '/api/artists/' + document.getElementById('descArtist').value, { description: document.getElementById('descText').value })">Submit</button>
-            `
-        },
-        {
-            task: "scrape fetch update download from post",
-            title: "Scrape From Post",
-            html: `
-                <input type="text" id="scrapePostId" class="input-textarea admin-input" placeholder="Post ID (e.g. 1876543210)">
-                <button class="btn btn-primary" onclick="adminRequest('POST', '/api/tasks/scrape', { postId: document.getElementById('scrapePostId').value })">Submit</button>
-            `
-        },
-        {
-            task: "download fetch specific post url",
-            title: "Download Post",
-            html: `
-                <input type="text" id="dlPostUrl" class="input-textarea admin-input" placeholder="Post URL">
-                <select id="dlPostContent" class="admin-input"><option value="" disabled selected>Content Rating</option>${generateOptionsHtml('Content', '')}</select>
-                <select id="dlPostSafety" class="admin-input"><option value="" disabled selected>Safety Rating</option>${generateOptionsHtml('Safety', '')}</select>
-                <button class="btn btn-primary" onclick="adminRequest('POST', '/api/tasks/download', { url: document.getElementById('dlPostUrl').value, contentRating: document.getElementById('dlPostContent').value, safetyRating: document.getElementById('dlPostSafety').value })">Submit</button>
-            `
-        },
-        {
-            task: "bot api token generate revoke view user",
-            title: "Manage Bot Tokens",
-            html: `
-                <input type="number" id="botTokenUserId" class="input-textarea admin-input" placeholder="User ID">
-                <div style="display: flex; gap: 5px; margin-top: 5px;">
-                    <button class="btn btn-primary" style="flex:1;" onclick="adminManageBotToken('GET')">View</button>
-                    <button class="btn btn-primary" style="flex:1;" onclick="adminManageBotToken('POST')">Generate</button>
-                    <button class="btn" style="flex:1; background: #a22; border-color: #711;" onclick="adminManageBotToken('DELETE')">Revoke</button>
-                </div>
-            `
-        }
-    ];
-
-    app.innerHTML = `
-        <div class="page-container admin-page">
-            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
-                <h1>Admin Control Panel</h1>
-                <button class="btn btn-primary" onclick="navigateTo('/admin/keys')">Manage Invite Keys &rarr;</button>
-                <button class="btn btn-primary" onclick="navigateTo('/admin/users')">Manage Users &rarr;</button>
-            </div>
-            <input type="text" id="adminTaskFilter" class="input-textarea" style="margin: 20px 0; max-width: 400px;" placeholder="Filter admin tasks by name...">
-            <div class="admin-tasks" id="adminTasksContainer">
-                ${cards.map(c => `
-                    <div class="admin-card" data-task="${c.task}">
-                        <h3>${c.title}</h3>
-                        ${c.html}
-                    </div>
-                `).join('')}
-            </div>
-        </div>
-    `;
-
-    document.getElementById('adminTaskFilter').addEventListener('input', (e) => {
-        const term = e.target.value.toLowerCase();
-        document.querySelectorAll('.admin-card').forEach(card => {
-            if (card.dataset.task.includes(term)) card.classList.remove('hidden');
-            else card.classList.add('hidden');
+    state.loading = true;
+    try {
+        const params = new URLSearchParams({
+            limit: POST_LIMIT,
+            offset: (pageNum - 1) * POST_LIMIT,
+            sort: state.filters.sort
         });
-    });
-}
+        state.filters.content.forEach((c) => params.append('content', c));
+        state.filters.safety.forEach((s) => params.append('safety', s));
 
-async function renderAdminKeysView(page) {
-    if (!canExecute()) {
-        navigateTo('/');
-        return;
-    }
+        const base = twitterId ? `/api/accounts/${encodeURIComponent(twitterId)}/posts` : '/api/posts';
+        const posts = await api(`${base}?${params.toString()}`);
 
-    app.innerHTML = `
-        <div class="page-container admin-page" style="max-width: 100%;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-                <h1>Manage Invite Keys</h1>
-                <button class="btn" onclick="navigateTo('/admin')">&larr; Back to Admin</button>
-            </div>
-
-            <!-- CREATE NEW KEY -->
-            <div class="new-key-card" style="margin-bottom: 30px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                <h3 style="margin: 0; border: none; padding: 0;">Create New Key:</h3>
-                <small>Grant role:</small>
-                <select id="newKeyRole" class="admin-input" style="width: auto; margin: 0;">
-                    <option value="Read">Read Role</option>
-                    <option value="Write">Write Role</option>
-                    <option value="Execute">Execute Role</option>
-                </select>
-                <small>Max Uses (-1 for unlimited):</small>
-                <input type="number" id="newKeyUses" class="input-textarea admin-input" style="width: 120px; margin: 0;" placeholder="Uses (-1 = Inf)" value="-1">
-
-                <div style="display: flex; align-items: center; gap: 5px;">
-                    <small>Expires:</small>
-                    <input type="datetime-local" id="newKeyExpires" class="admin-input" style="margin: 0;" title="Leave blank for never">
-                </div>
-
-                <button class="btn btn-primary" onclick="createNewKey()">Generate</button>
-            </div>
-
-            <!-- KEYS TABLE -->
-            <div style="overflow-x: auto;">
-                <table class="admin-table">
-                    <thead>
-                        <tr>
-                            <th>Key</th>
-                            <th>Role</th>
-                            <th>Uses (Current / Max)</th>
-                            <th>Expires At (Local Time)</th>
-                            <th>Creator ID</th>
-                            <th>Created At</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="keysTableBody">
-                        <tr><td colspan="7">Loading keys...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-            <div id="keysPagination" class="pagination"></div>
-        </div>
-    `;
-
-    fetchAndRenderKeys(page);
-}
-
-async function fetchAndRenderKeys(page) {
-    try {
-        const res = await fetch(`/api/keys?page=${page}`);
-        const keys = await res.json();
-        const tbody = document.getElementById('keysTableBody');
-
-        if (keys.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="7" style="text-align: center;">No keys found on this page.</td></tr>`;
-        } else {
-            tbody.innerHTML = keys.map(k => {
-                const isUnlimited = k.maxUses === -1;
-                const usageText = isUnlimited ? `${k.timesUsed} / &infin;` : `${k.timesUsed} /`;
-
-                // Format Expiration Date for the HTML input (YYYY-MM-DDThh:mm)
-                let expDate = '';
-                if (k.expiresAt !== -1) {
-                    // Adjust to local timezone format for datetime-local input
-                    const d = new Date(k.expiresAt * 1000);
-                    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
-                    expDate = d.toISOString().slice(0, 16);
-                }
-
-                return `
-                <tr>
-                    <td style="font-family: monospace; font-size: 1.1rem; color: var(--primary);">${k.inviteKey}</td>
-                    <td>
-                        <select id="role-${k.id}" class="admin-input" style="margin: 0; min-width: 90px;">
-                            <option value="Read" ${k.grantRole === 'Read' ? 'selected' : ''}>Read</option>
-                            <option value="Write" ${k.grantRole === 'Write' ? 'selected' : ''}>Write</option>
-                            <option value="Execute" ${k.grantRole === 'Execute' ? 'selected' : ''}>Execute</option>
-                        </select>
-                    </td>
-                    <td style="display: flex; align-items: center; gap: 8px; border-bottom: none;">
-                        <span style="white-space: nowrap;">${usageText}</span>
-                        <input type="number" id="uses-${k.id}" class="admin-input input-textarea" style="width: 70px; margin: 0;" value="${k.maxUses}">
-                    </td>
-                    <td>
-                        <input type="datetime-local" id="expires-${k.id}" class="admin-input" style="margin: 0;" value="${expDate}" title="Clear to make permanent">
-                    </td>
-                    <td style="color: #aaa;">${k.createdByUserId === 0 ? 'System' : k.createdByUserId}</td>
-                    <td style="color: #aaa; font-size: 0.85rem;">${new Date(k.creationDate * 1000).toLocaleString()}</td>
-                    <td>
-                        <button class="btn" style="background: #2a2; margin-bottom: 4px; width: 100%;" onclick="saveKey(${k.id})">Save</button>
-                        <button class="btn" style="background: #a22; width: 100%;" onclick="deleteKey(${k.id})">Delete</button>
-                    </td>
-                </tr>
-            `}).join('');
-        }
-
-        const paginationDiv = document.getElementById('keysPagination');
-        let prevDisabled = page <= 1 ? 'disabled' : '';
-        let nextDisabled = keys.length < 10 ? 'disabled' : '';
-
-        paginationDiv.innerHTML = `
-            <button class="page-btn" ${prevDisabled} onclick="navigateTo('/admin/keys?page=${page - 1}')">Previous</button>
-            <span class="pagination-text">Page ${page}</span>
-            <button class="page-btn" ${nextDisabled} onclick="navigateTo('/admin/keys?page=${page + 1}')">Next</button>
-        `;
-
-    } catch (e) {
-        alert("Failed to fetch keys.");
-        console.error(e);
+        state.pageCache[key] = { posts, scrollY: 0 };
+        renderPosts(posts, pageNum, twitterId);
+        window.scrollTo(0, 0);
+    } catch (err) {
+        document.getElementById('gallery').innerHTML = `<p style="padding:20px;">Failed to load posts: ${esc(err.message)}</p>`;
+    } finally {
+        state.loading = false;
     }
 }
 
-async function createNewKey() {
-    const role = document.getElementById('newKeyRole').value;
-    const maxUses = document.getElementById('newKeyUses').value;
-    const expiresInput = document.getElementById('newKeyExpires').value;
-
-    // Convert local datetime to Unix Epoch Seconds, or send -1 if empty
-    const expiresAt = expiresInput ? Math.floor(new Date(expiresInput).getTime() / 1000) : -1;
-
-    const res = await fetch('/api/keys', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role, maxUses, expiresAt })
-    });
-
-    const data = await res.json();
-    if (data.success) {
-        navigateTo('/admin/keys?page=1');
+function renderPosts(posts, pageNum, twitterId) {
+    const gallery = document.getElementById('gallery');
+    if (!posts.length) {
+        gallery.innerHTML = '<p style="padding:20px;">No more posts available.</p>';
     } else {
-        alert(data.error || "Failed to create key");
-    }
-}
+        gallery.innerHTML = posts.map((post) => {
+            const shown = post.media.slice(0, 4);
+            const extra = post.media.length - 4;
+            const rows = [];
 
-async function saveKey(id) {
-    const role = document.getElementById(`role-${id}`).value;
-    const maxUses = document.getElementById(`uses-${id}`).value;
-    const expiresInput = document.getElementById(`expires-${id}`).value;
-
-    const expiresAt = expiresInput ? Math.floor(new Date(expiresInput).getTime() / 1000) : -1;
-
-    const res = await fetch(`/api/keys/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role, maxUses, expiresAt })
-    });
-
-    if (res.ok) {
-        const page = parseInt(new URLSearchParams(window.location.search).get('page')) || 1;
-        fetchAndRenderKeys(page);
-    } else {
-        alert("Failed to update key.");
-    }
-}
-
-async function deleteKey(id) {
-    if (!confirm("Are you sure you want to permanently delete this key?")) return;
-
-    const res = await fetch(`/api/keys/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-        const page = parseInt(new URLSearchParams(window.location.search).get('page')) || 1;
-        fetchAndRenderKeys(page);
-    } else {
-        alert("Failed to delete key.");
-    }
-}
-
-// ==========================================
-// USER MANAGEMENT VIEW
-// ==========================================
-
-async function renderAdminUsersView(page) {
-    if (!canExecute()) {
-        navigateTo('/');
-        return;
-    }
-
-    app.innerHTML = `
-        <div class="page-container admin-page" style="max-width: 100%;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-                <h1>Manage Users</h1>
-                <button class="btn" onclick="navigateTo('/admin')">&larr; Back to Admin</button>
-            </div>
-
-            <div style="overflow-x: auto;">
-                <table class="admin-table">
-                    <thead>
-                        <tr>
-                            <th>ID / Username</th>
-                            <th>Role</th>
-                            <th>Banned</th>
-                            <th>Admin Note</th>
-                            <th>Joined (Key Used)</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="usersTableBody">
-                        <tr><td colspan="6">Loading users...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-            <div id="usersPagination" class="pagination"></div>
-        </div>
-    `;
-
-    fetchAndRenderUsers(page);
-}
-
-async function fetchAndRenderUsers(page) {
-    try {
-        const res = await fetch(`/api/users?page=${page}`);
-        const users = await res.json();
-        const tbody = document.getElementById('usersTableBody');
-
-        if (users.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="6" style="text-align: center;">No users found.</td></tr>`;
-        } else {
-            tbody.innerHTML = users.map(u => {
-                const joinedDate = new Date(u.creationDate).toLocaleDateString();
-                const keyUsed = u.inviteKeyUsed ? `<br><small style="color:var(--text-muted)">Key: ${u.inviteKeyUsed}</small>` : '';
-
-                return `
-                <tr>
-                    <td>
-                        <strong class="text-primary">${u.username}</strong><br>
-                        <small style="color: #888;">ID: ${u.id}</small>
-                    </td>
-                    <td>
-                        <select id="u-role-${u.id}" class="admin-input" style="margin: 0;">
-                            <option value="Read" ${u.role === 'Read' ? 'selected' : ''}>Read</option>
-                            <option value="Write" ${u.role === 'Write' ? 'selected' : ''}>Write</option>
-                            <option value="Execute" ${u.role === 'Execute' ? 'selected' : ''}>Execute</option>
-                        </select>
-                    </td>
-                    <td>
-                        <select id="u-banned-${u.id}" class="admin-input" style="margin: 0; background: ${u.banned ? '#421111' : '#111'};">
-                            <option value="false" ${!u.banned ? 'selected' : ''}>False</option>
-                            <option value="true" ${u.banned ? 'selected' : ''}>TRUE</option>
-                        </select>
-                    </td>
-                    <td>
-                        <input type="text" id="u-note-${u.id}" class="admin-input input-textarea" style="margin: 0; width: 100%; min-width: 150px;" value="${u.note || ''}" placeholder="Internal note...">
-                    </td>
-                    <td style="font-size: 0.85rem;">
-                        ${joinedDate}
-                        ${keyUsed}
-                    </td>
-                    <td>
-                        <button class="btn" style="background: #2a2; width: 100%;" onclick="saveUser(${u.id})">Save</button>
-                    </td>
-                </tr>
-            `}).join('');
-        }
-
-        const paginationDiv = document.getElementById('usersPagination');
-        let prevDisabled = page <= 1 ? 'disabled' : '';
-        let nextDisabled = users.length < 10 ? 'disabled' : '';
-
-        paginationDiv.innerHTML = `
-            <button class="page-btn" ${prevDisabled} onclick="navigateTo('/admin/users?page=${page - 1}')">Previous</button>
-            <span class="pagination-text">Page ${page}</span>
-            <button class="page-btn" ${nextDisabled} onclick="navigateTo('/admin/users?page=${page + 1}')">Next</button>
-        `;
-
-    } catch (e) {
-        alert("Failed to fetch users.");
-        console.error(e);
-    }
-}
-
-async function saveUser(id) {
-    const role = document.getElementById(`u-role-${id}`).value;
-    const bannedStr = document.getElementById(`u-banned-${id}`).value;
-    const note = document.getElementById(`u-note-${id}`).value;
-
-    const banned = (bannedStr === "true");
-
-    // Prevent accidental self-demotion
-    if (currentUser.username && id === currentUser.id && role !== 'Execute') {
-        if (!confirm("WARNING: You are about to remove your own Execute permissions! Are you sure?")) {
-            return;
-        }
-    }
-
-    const res = await fetch(`/api/users/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role, banned, note })
-    });
-
-    if (res.ok) {
-        // Subtle visual confirmation without a blocking alert
-        const btn = event.target;
-        const originalText = btn.innerText;
-        btn.innerText = "Saved!";
-        btn.style.background = "#181";
-        setTimeout(() => {
-            btn.innerText = originalText;
-            btn.style.background = "#2a2";
-
-            // Re-fetch to update background colors (like banned red tint)
-            const page = parseInt(new URLSearchParams(window.location.search).get('page')) || 1;
-            fetchAndRenderUsers(page);
-        }, 1000);
-    } else {
-        alert("Failed to update user.");
-    }
-}
-
-function submitEditAccount() {
-    const handle = document.getElementById('editAccHandle').value;
-    if (!handle) return alert("Target handle required.");
-
-    const body = {};
-    const dName = document.getElementById('editAccDisplay').value;
-    const status = document.getElementById('editAccStatus').value;
-    const prot = document.getElementById('editAccProtected').value;
-    const dl = document.getElementById('editAccDownload').value;
-    const safe = document.getElementById('editAccSafety').value;
-
-    if (dName) body.displayName = dName;
-    if (status) body.accountStatus = status;
-    if (prot !== "") body.isProtected = (prot === "true");
-    if (dl !== "") body.downloadStatus = (dl === "true");
-    if (safe) body.safetyRating = safe;
-
-    adminRequest('PATCH', `/api/accounts/${handle}`, body);
-}
-
-async function adminManageBotToken(action) {
-    const userId = document.getElementById('botTokenUserId').value;
-    if (!userId) {
-        return alert("Please enter a User ID.");
-    }
-
-    if (action === 'POST' && !confirm(`Generate a new bot token for User ID ${userId}? Any existing token will be overwritten.`)) return;
-    if (action === 'DELETE' && !confirm(`Revoke the bot token for User ID ${userId}?`)) return;
-
-    try {
-        const res = await fetch(`/api/users/${userId}/token`, {
-            method: action,
-            headers: { 'Content-Type': 'application/json' }
-        });
-
-        const data = await res.json();
-
-        if (data.success) {
-            if (action === 'GET') {
-                prompt(`Active Bot Token for User ${userId}:`, data.token);
-            } else if (action === 'POST') {
-                prompt(`New Bot Token generated for User ${userId}. Copy it now:`, data.token);
-            } else if (action === 'DELETE') {
-                alert(`Bot token revoked for User ${userId}.`);
+            for (let i = 0; i < shown.length; i += 2) {
+                const items = shown.slice(i, i + 2).map((m, idx) => {
+                    const isLastExtra = (i + idx === 3) && extra > 0;
+                    const mediaEl = m.mediaType.includes('mp4')
+                        ? `<video src="${mediaSrc(m)}" controls></video>`
+                        : `<a href="/post/${esc(post.postId)}" data-nav="/post/${esc(post.postId)}" style="display:block;width:100%;height:100%;">
+                               <img src="${thumbSrc(m)}" loading="lazy" alt="">
+                           </a>`;
+                    return `
+                        <div class="card-media-item">
+                            ${mediaEl}
+                            ${isLastExtra ? `<div class="more-media-overlay">+${extra}</div>` : ''}
+                            <div class="card-overlay">${ratingControls(m.id, 'media', m.contentRating, m.safetyRating, true)}</div>
+                        </div>`;
+                }).join('');
+                rows.push(`<div class="card-media-row">${items}</div>`);
             }
-        } else {
-            alert(data.error || data.message || "Action failed.");
-        }
-    } catch (e) {
-        alert("Request failed: " + e);
+
+            return `
+                <article class="post-card" data-card-nav="/post/${esc(post.postId)}">
+                    <div class="card-media-grid">${rows.join('')}</div>
+                    <div class="card-footer">
+                        <a href="/post/${esc(post.postId)}" data-nav="/post/${esc(post.postId)}" style="color:inherit;text-decoration:none;display:block;">
+                            <div class="card-header">
+                                <span class="card-author">${esc(post.screenName)}</span>
+                                <span class="card-date">${new Date(post.postDate * 1000).toLocaleDateString()}</span>
+                            </div>
+                            <div class="card-caption">${esc(post.postText)}</div>
+                        </a>
+                        ${canWrite() ? `
+                            <div class="card-rating">
+                                <span>Post Rating:</span>
+                                ${ratingControls(post.postId, 'post', post.contentRating, post.safetyRating, true)}
+                            </div>` : ''}
+                    </div>
+                </article>`;
+        }).join('');
     }
-}
 
-async function renderProfileView() {
-    if (!currentUser.loggedIn) {
-        navigateTo('/');
-        return;
-    }
-
-    app.innerHTML = `
-        <div class="page-container" style="max-width: 600px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-                <h1>My Account</h1>
-                <span style="color: var(--text-muted);">Role: <strong style="color: var(--accent);">${currentUser.role}</strong></span>
-            </div>
-
-            <div class="admin-card" style="margin-bottom: 25px;">
-                <h3 style="margin-top: 0;">Profile Details</h3>
-                <div class="form-group">
-                    <label>Username</label>
-                    <input type="text" id="meUsername" class="form-input" placeholder="Display name and login name">
-                </div>
-                <div class="form-group">
-                    <label>Email (Optional)</label>
-                    <input type="email" id="meEmail" class="form-input" placeholder="Set this in case you need to be contacted">
-                </div>
-                <div class="form-group">
-                    <label>New Password</label>
-                    <input type="password" id="mePassword" class="form-input" placeholder="Leave blank to keep current password">
-                </div>
-                <div class="form-group">
-                    <label>About Me</label>
-                    <textarea id="meAbout" class="form-input" rows="4" placeholder="Info about you (external sites, names, etc)"></textarea>
-                </div>
-
-                <div style="display: flex; gap: 10px; margin-top: 20px;">
-                    <button class="btn btn-primary" style="flex: 1;" onclick="saveProfile()">Save Changes</button>
-                    <button class="btn" style="background: #a22; border-color: #711;" onclick="deleteAccount()">Delete Account</button>
-                </div>
-            </div>
-        </div>
+    const base = twitterId ? `/account/${encodeURIComponent(twitterId)}` : '/';
+    const pageUrl = (p) => `${base}?page=${p}`;
+    document.getElementById('pagination').innerHTML = `
+        <button type="button" class="page-btn" ${pageNum <= 1 ? 'disabled' : ''} data-nav="${pageUrl(pageNum - 1)}">Previous Page</button>
+        <span class="pagination-text">Page ${pageNum}</span>
+        <button type="button" class="page-btn" ${posts.length < POST_LIMIT ? 'disabled' : ''} data-nav="${pageUrl(pageNum + 1)}">Next Page</button>
     `;
-
-    // Fetch current profile details
-    try {
-        const res = await fetch('/api/me');
-        if (res.ok) {
-            const data = await res.json();
-            document.getElementById('meUsername').value = data.username || '';
-            document.getElementById('meEmail').value = data.email || '';
-            document.getElementById('meAbout').value = data.aboutMe || '';
-        }
-    } catch (e) {
-        console.error("Failed to fetch profile details", e);
-    }
 }
 
-async function saveProfile() {
-    const username = document.getElementById('meUsername').value;
-    const email = document.getElementById('meEmail').value;
-    const password = document.getElementById('mePassword').value;
-    const aboutMe = document.getElementById('meAbout').value;
-
-    const payload = { username, email, aboutMe };
-    if (password) payload.password = password;
-
-    const res = await fetch('/api/me', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-    });
-
-    const data = await res.json();
-    if (data.success) {
-        alert("Profile updated successfully!");
-        currentUser.username = data.username;
-        renderAuth(); // Update the top bar username visually
-        document.getElementById('mePassword').value = ''; // clear password field
-    } else {
-        alert(data.error || "Failed to update profile.");
-    }
-}
-
-async function deleteAccount() {
-    const confirm1 = confirm("Are you completely sure you want to delete your account? This action cannot be undone.");
-    if (!confirm1) return;
-
-    const confirm2 = prompt("Type 'DELETE' to confirm account termination:");
-    if (confirm2 !== 'DELETE') {
-        alert("Account deletion cancelled.");
-        return;
-    }
-
-    const res = await fetch('/api/me', { method: 'DELETE' });
-    if (res.ok) {
-        alert("Account deleted.");
-        currentUser = { loggedIn: false, username: null, role: 'Read' };
-        navigateTo('/');
-        location.reload();
-    } else {
-        alert("Failed to delete account.");
-    }
-}
-
-// Uses cookies automatically, no Auth Header needed!
-async function adminRequest(method, url, body) {
-    try {
-        const options = {
-            method: method,
-            headers: {}
-        };
-
-        if (body) {
-            options.headers['Content-Type'] = 'application/json';
-            options.body = JSON.stringify(body);
-        }
-
-        const res = await fetch(url, options);
-        const data = await res.json();
-
-        if (data.success) {
-            alert("Success: " + (data.message || JSON.stringify(data)));
-        } else {
-            alert("Error: " + (data.error || "Unknown error occurred"));
-        }
-    } catch (e) {
-        alert("Request Failed: " + e);
-    }
-}
+// --- ARTISTS & ACCOUNTS ---
 
 async function renderAllArtistsView() {
+    const key = location.pathname + location.search;
+
     app.innerHTML = `
         <div class="page-container">
-            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+            <div class="page-header">
                 <h1>All Artists</h1>
-                <input type="text" id="artistPageSearch" class="input-textarea" style="max-width: 300px; margin: 0;" placeholder="Filter artists by name...">
+                <input type="search" id="artistPageSearch" class="form-input" style="max-width:300px;" placeholder="Filter artists by name...">
             </div>
-            <div id="artistsList" class="gallery" style="margin-top: 20px;">
-                <p>Loading artists...</p>
-            </div>
+            <div id="artistsList" class="gallery"><p>Loading artists...</p></div>
         </div>`;
 
-    try {
-        const res = await fetch('/api/artists');
-        const allArtists = await res.json();
+    const listEl = document.getElementById('artistsList');
+    const searchEl = document.getElementById('artistPageSearch');
 
-        const container = document.getElementById('artistsList');
-        const searchInput = document.getElementById('artistPageSearch');
-
-        // Helper function to render a specific list of artists
-        const renderList = (artistsToRender) => {
-            if (artistsToRender.length === 0) {
-                container.innerHTML = '<p>No artists match your search.</p>';
-                return;
-            }
-
-            container.innerHTML = artistsToRender.map(a => {
+    const render = (items) => {
+        listEl.innerHTML = items.length
+            ? items.map((a) => {
                 const url = `/artist/${encodeURIComponent(a.name)}`;
                 return `
-                <a href="${url}" class="post-card" onclick="if(event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); navigateTo('${url}'); }" style="padding: 15px; display: block; height: auto; text-decoration: none; color: inherit;">
-                    <h3 class="text-primary">${a.name}</h3>
-                    <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 5px;">${a.description || 'No description provided.'}</p>
-                </a>
-            `}).join('');
+                    <a href="${url}" data-nav="${url}" class="post-card" style="padding:16px;">
+                        <h3 class="text-primary">${esc(a.name)}</h3>
+                        <p class="muted" style="font-size:0.85rem;margin-top:6px;">${esc(a.description || 'No description provided.')}</p>
+                    </a>`;
+            }).join('')
+            : '<p>No artists match your search.</p>';
+    };
+
+    try {
+        let entry = state.pageCache[key];
+        if (!entry?.artists) {
+            const artists = await api('/api/artists');
+            if (state.urlKey !== key) return;
+            entry = state.pageCache[key] = { scrollY: 0, ...state.pageCache[key], artists, query: '' };
+        }
+
+        searchEl.value = entry.query || '';
+        const filterAndRender = () => {
+            const q = searchEl.value.toLowerCase();
+            render(q ? entry.artists.filter((a) => a.name.toLowerCase().includes(q)) : entry.artists);
         };
 
-        // Render the full list initially
-        renderList(allArtists);
+        filterAndRender();
+        window.scrollTo(0, entry.scrollY || 0);
 
-        // Listen for typing in the search bar and filter instantly
-        searchInput.addEventListener('input', (e) => {
-            const searchTerm = e.target.value.toLowerCase();
-            const filteredArtists = allArtists.filter(a =>
-                a.name.toLowerCase().includes(searchTerm)
-            );
-            renderList(filteredArtists);
+        searchEl.addEventListener('input', () => {
+            entry.query = searchEl.value;
+            filterAndRender();
         });
-
-    } catch (e) {
-        document.getElementById('artistsList').innerHTML = '<p>Error loading artists.</p>';
+    } catch {
+        listEl.innerHTML = '<p>Error loading artists.</p>';
     }
 }
 
-async function renderArtistView(name) {
-    const res = await fetch(`/api/artists/slug/${name}`);
-    const data = await res.json();
+async function renderArtistView(encodedName) {
+    window.scrollTo(0, 0);
+    const data = await api(`/api/artists/slug/${encodedName}`);
     app.innerHTML = `
         <div class="page-container">
-            <h1>Artist: ${data.name}</h1>
-            <p>${data.description || ''}</p>
-            <br>
-            <h3>Aliases</h3>
-            <ul>${data.aliases.map(a => `<li>${a.aliasName} (${a.safetyRating})</li>`).join('')}</ul>
-            <br>
-            <h3>Connected Accounts</h3>
-            <div class="gallery">
-                ${data.accounts.map(acc => `
-                    <a href="/account/${acc.twitterId}" class="post-card" onclick="if(event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); navigateTo('/account/${acc.twitterId}'); }" style="text-decoration: none; color: inherit;">
-                        <div class="card-footer" style="height: 100%;">
-                            <strong class="text-primary">@${acc.screenName}</strong><br>${acc.displayName}<br>
-                            <small>Status: ${acc.accountStatus}</small><br>
-                            <small>Safety Rating: ${acc.safetyRating}</small>
-                        </div>
-                    </a>
-                `).join('')}
+            <h1>Artist: ${esc(data.name)}</h1>
+            <p style="margin-top:8px;">${esc(data.description)}</p>
+            <h3 style="margin:20px 0 8px;">Aliases</h3>
+            <ul style="padding-left:20px;">
+                ${data.aliases.map((a) => `<li>${esc(a.aliasName)} (${esc(a.safetyRating)})</li>`).join('')}
+            </ul>
+            <h3 style="margin:20px 0 8px;">Connected Accounts</h3>
+            <div class="gallery" style="padding:0;">
+                ${data.accounts.map((acc) => `
+                    <a href="/account/${esc(acc.twitterId)}" data-nav="/account/${esc(acc.twitterId)}" class="post-card" style="padding:14px;">
+                        <strong class="text-primary">@${esc(acc.screenName)}</strong>
+                        <div>${esc(acc.displayName)}</div>
+                        <small class="muted" style="margin-top:6px;">Status: ${esc(acc.accountStatus)}</small>
+                        <small class="muted">Safety Rating: ${esc(acc.safetyRating)}</small>
+                    </a>`).join('')}
             </div>
         </div>`;
 }
 
 async function renderAccountView(twitterId, page) {
-    if (!accountCache[twitterId]) {
-        const res = await fetch(`/api/accounts/${twitterId}`);
-        accountCache[twitterId] = await res.json();
+    if (!state.accountCache[twitterId]) {
+        state.accountCache[twitterId] = await api(`/api/accounts/${encodeURIComponent(twitterId)}`);
     }
-    const acc = accountCache[twitterId];
+    const acc = state.accountCache[twitterId];
 
     app.innerHTML = `
         <div class="account-container">
             <aside class="sidebar" id="sidebar">
-                <a href="javascript:void(0)" onclick="navigateToArtistById(${acc.artistId})" class="text-primary" style="display: inline-block; margin-bottom: 15px; font-weight: bold;">← View Artist</a>
-
-                <a href="https://x.com/${acc.screenName}" target="_blank"><h2>@${acc.screenName}</h2></a>
-                <p><strong>${acc.displayName}</strong></p>
-                <br>
-                <p>Safety Rating: ${acc.safetyRating}</p>
-                <p>Status: ${acc.accountStatus}</p>
-                <p>Protected: ${acc.isProtected}</p>
-                <p>Download Status: ${acc.downloadStatus}</p>
-                <br>
-                <small class="card-date">Twitter ID: ${acc.twitterId}</small><br>
-                <small class="card-date">Artist ID: ${acc.artistId}</small>
+                <a href="#" id="viewArtistLink" class="text-primary" style="display:inline-block;margin-bottom:14px;font-weight:700;">← View Artist</a>
+                <h2><a href="https://x.com/${encodeURIComponent(acc.screenName)}" target="_blank" rel="noopener">@${esc(acc.screenName)}</a></h2>
+                <p style="margin:6px 0 14px;"><strong>${esc(acc.displayName)}</strong></p>
+                <p>Safety Rating: ${esc(acc.safetyRating)}</p>
+                <p>Status: ${esc(acc.accountStatus)}</p>
+                <p>Protected: ${esc(acc.isProtected)}</p>
+                <p>Download Status: ${esc(acc.downloadStatus)}</p>
+                <div style="margin-top:14px;">
+                    <small class="card-date">Twitter ID: ${esc(acc.twitterId)}</small><br>
+                    <small class="card-date">Artist ID: ${esc(acc.artistId)}</small>
+                </div>
             </aside>
             <div class="main-content">
-                <div style="padding: 15px 15px 0 15px;">
-                    <button class="btn" onclick="document.getElementById('sidebar').classList.toggle('hidden')">Toggle Sidebar</button>
+                <div style="padding:14px 14px 0;">
+                    <button type="button" class="btn" id="toggleSidebarBtn">Toggle Sidebar</button>
                 </div>
                 <div id="gallery" class="gallery"></div>
                 <div id="pagination" class="pagination"></div>
             </div>
         </div>`;
 
-    loadPage(twitterId, page);
+    document.getElementById('toggleSidebarBtn').addEventListener('click', () => {
+        document.getElementById('sidebar').classList.toggle('hidden');
+    });
+    document.getElementById('viewArtistLink').addEventListener('click', async (e) => {
+        e.preventDefault();
+        try {
+            const artist = await api(`/api/artists/${encodeURIComponent(acc.artistId)}`);
+            if (artist?.name) navigateTo(`/artist/${encodeURIComponent(artist.name)}`);
+            else alert('Artist not found.');
+        } catch {
+            alert('Artist not found.');
+        }
+    });
+
+    await loadPostsPage(twitterId, page);
+}
+
+// --- POST & MEDIA DETAIL ---
+
+function getGridDims(count) {
+    const map = [[1, 1], [2, 1], [2, 2], [2, 2], [3, 2], [3, 2], [4, 2], [4, 2], [3, 3]];
+    if (count >= 1 && count <= 9) return { cols: map[count - 1][0], rows: map[count - 1][1] };
+    if (count <= 12) return { cols: 4, rows: 3 };
+    if (count <= 15) return { cols: 5, rows: 3 };
+    if (count === 16) return { cols: 4, rows: 4 };
+    if (count <= 20) return { cols: 5, rows: 4 };
+    const cols = Math.ceil(Math.sqrt(count));
+    return { cols, rows: Math.ceil(count / cols) };
 }
 
 async function renderPostDetail(postId) {
-    const res = await fetch(`/api/posts/${postId}`);
-    const post = await res.json();
-    const columns = post.media.length > 1 ? 'repeat(2, auto)' : 'auto';
+    window.scrollTo(0, 0);
+    const post = await api(`/api/posts/${encodeURIComponent(postId)}`);
+    const { cols, rows } = getGridDims(post.media.length);
 
     app.innerHTML = `
-    <div class="detail-view">
-        <div class="detail-content" style="grid-template-columns: ${columns};">
-            ${post.media.map(m => {
-        const filename = m.localPath.split(/[\\/]/).pop();
-        const src = `/images/${m.contentRating}/${m.safetyRating}/${filename}`;
-        return `
-                <div class="detail-media-wrapper">
-                    ${m.mediaType.includes('mp4') ?
-                        `<video src="${src}" controls></video>` :
-                        `<img src="${src}" onclick="navigateTo('/media/${m.id}')">`
-                    }
-                </div>`;
-    }).join('')}
-        </div>
-
-        <div class="detail-footer">
-            <div class="detail-footer-inner">
-                <div style="flex: 1; min-width: 0;">
-                    <div style="margin-bottom: 8px;">
-                        <a href="javascript:void(0)" onclick="navigateTo('/account/${post.twitterId}')" class="text-primary" style="font-size: 1.1rem; font-weight: bold;">← View Account</a>
+        <div class="detail-view">
+            <div class="detail-content" data-count="${post.media.length}" style="--grid-cols:${cols};--grid-rows:${rows};">
+                ${post.media.map((m) => `
+                    <div class="detail-media-wrapper">
+                        ${m.mediaType.includes('mp4')
+        ? `<video src="${mediaSrc(m)}" controls></video>`
+        : `<img src="${mediaSrc(m)}" data-nav="/media/${esc(m.id)}" alt="">`}
+                    </div>`).join('')}
+            </div>
+            <div class="detail-footer">
+                <div class="detail-footer-inner">
+                    <div style="flex:1 1 260px;min-width:0;">
+                        <div style="margin-bottom:8px;">
+                            <a href="/account/${esc(post.twitterId)}" data-nav="/account/${esc(post.twitterId)}" class="text-primary" style="font-size:1.05rem;font-weight:700;">← View Account</a>
+                        </div>
+                        <div class="detail-meta">
+                            <span>Post ID: ${esc(post.postId)}</span><span>•</span>
+                            <span>${new Date(post.postDate * 1000).toLocaleString()}</span>
+                        </div>
+                        <div class="detail-text">${esc(post.postText) || '&nbsp;'}</div>
+                        <a href="https://x.com/i/status/${encodeURIComponent(post.postId)}" target="_blank" rel="noopener" class="text-primary" style="font-size:0.85rem;">Original Twitter Post ↗</a>
                     </div>
-                    <div class="detail-meta">
-                        <span>Post ID: ${post.postId}</span><span>•</span>
-                        <span>${new Date(post.postDate * 1000).toLocaleString()}</span>
+                    <div class="controls-col">
+                        <small>Post Rating:</small>
+                        ${ratingControls(post.postId, 'post', post.contentRating, post.safetyRating)}
                     </div>
-                    <div class="detail-text">${post.postText || '&nbsp;'}</div>
-                    <a href="https://x.com/i/status/${post.postId}" target="_blank" class="text-primary" style="font-size: 0.85rem;">Original Twitter Post ↗</a>
-                </div>
-
-                <div class="controls-col">
-                    <small>Post Rating:</small>
-                    ${renderRatingControls(post.postId, 'post', post.contentRating, post.safetyRating)}
                 </div>
             </div>
-        </div>
-    </div>`;
+        </div>`;
 }
 
 async function renderMediaDetail(mediaId) {
-    const res = await fetch(`/api/media/${mediaId}`);
-    const m = await res.json();
-    const filename = m.localPath.split(/[\\/]/).pop();
-    const src = `/images/${m.contentRating}/${m.safetyRating}/${filename}`;
-
-    let captionContent = !canWrite()
-        ? `<div class="detail-text" style="text-align: center; color: #ccc;">${m.caption || ''}</div>`
-        : `
-            <div class="caption-editor">
-                <textarea id="caption-input" class="input-textarea" rows="2" placeholder="Enter media caption...">${m.caption || ''}</textarea>
-                <button class="btn btn-primary" onclick="updateCaption(${m.id})">Save Caption</button>
-            </div>`;
+    window.scrollTo(0, 0);
+    const m = await api(`/api/media/${encodeURIComponent(mediaId)}`);
 
     app.innerHTML = `
         <div class="detail-view">
             <div class="detail-content">
                 <div class="detail-media-wrapper">
-                    ${m.mediaType.includes('mp4') ? `<video src="${src}" controls></video>` : `<img src="${src}">`}
+                    ${m.mediaType.includes('mp4') ? `<video src="${mediaSrc(m)}" controls></video>` : `<img src="${mediaSrc(m)}" alt="">`}
                 </div>
             </div>
-
             <div class="detail-footer">
                 <div class="detail-footer-inner">
-                    <div style="width: 250px; min-width: 0;">
-                        <div style="margin-bottom: 6px;">
-                            <a href="javascript:void(0)" onclick="navigateTo('/post/${m.postId}')" class="text-primary" style="font-size: 1rem; font-weight: bold;">← View Post</a>
+                    <div style="flex:0 1 240px;min-width:0;">
+                        <div style="margin-bottom:6px;">
+                            <a href="/post/${esc(m.postId)}" data-nav="/post/${esc(m.postId)}" class="text-primary" style="font-size:1rem;font-weight:700;">← View Post</a>
                         </div>
                         <div class="detail-meta">
-                            <span>Media ID: ${m.id}</span><span>•</span><span>${m.mediaType}</span>
+                            <span>Media ID: ${esc(m.id)}</span><span>•</span><span>${esc(m.mediaType)}</span>
                         </div>
                     </div>
-
-                    <div style="flex: 1; display: flex; justify-content: center;">
-                        ${captionContent}
+                    <div style="flex:1 1 280px;display:flex;justify-content:center;">
+                        ${canWrite() ? `
+                            <form id="captionForm" class="caption-editor">
+                                <textarea id="captionInput" class="form-input" rows="2" placeholder="Enter media caption...">${esc(m.caption)}</textarea>
+                                <button type="submit" class="btn btn-primary">Save Caption</button>
+                            </form>` : `<div class="detail-text" style="color:#ccc;">${esc(m.caption)}</div>`}
                     </div>
-
-                    <div class="controls-col" style="width: 250px;">
+                    <div class="controls-col">
                         <small>Media Rating:</small>
-                        ${renderRatingControls(m.id, 'media', m.contentRating, m.safetyRating)}
+                        ${ratingControls(m.id, 'media', m.contentRating, m.safetyRating)}
                     </div>
                 </div>
             </div>
         </div>`;
+
+    document.getElementById('captionForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+            await api(`/api/media/${encodeURIComponent(m.id)}`, {
+                method: 'PATCH',
+                body: { caption: document.getElementById('captionInput').value }
+            });
+            alert('Caption updated!');
+        } catch (err) {
+            alert(`Failed to update caption: ${err.message}`);
+        }
+    });
 }
 
-// --- PAGINATION & CACHED RENDERER ---
+// --- USER PROFILE ---
 
-async function loadPage(twitterId, pageNum) {
-    if (isLoading) return;
-    const urlKey = window.location.pathname + window.location.search;
+async function renderProfileView() {
+    if (!state.user.loggedIn) return navigateTo('/');
+    window.scrollTo(0, 0);
 
-    if (pageCache[urlKey] && pageCache[urlKey].posts) {
-        renderPosts(pageCache[urlKey].posts, pageNum, twitterId);
-        window.scrollTo(0, pageCache[urlKey].scrollY || 0);
-        return;
+    app.innerHTML = `
+        <div class="page-container" style="max-width:600px;">
+            <div class="page-header">
+                <h1>My Account</h1>
+                <span class="muted">Role: <strong style="color:var(--accent);">${esc(state.user.role)}</strong></span>
+            </div>
+            <form id="profileForm" class="admin-card">
+                <h3>Profile Details</h3>
+                <div class="form-group">
+                    <label for="meUsername">Username</label>
+                    <input type="text" id="meUsername" class="form-input" placeholder="Display name and login name">
+                </div>
+                <div class="form-group">
+                    <label for="meEmail">Email (Optional)</label>
+                    <input type="email" id="meEmail" class="form-input" placeholder="Set this in case you need to be contacted">
+                </div>
+                <div class="form-group">
+                    <label for="mePassword">New Password</label>
+                    <input type="password" id="mePassword" class="form-input" placeholder="Leave blank to keep current password">
+                </div>
+                <div class="form-group">
+                    <label for="meAbout">About Me</label>
+                    <textarea id="meAbout" class="form-input" rows="4" placeholder="Info about you (external sites, names, etc)"></textarea>
+                </div>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                    <button type="submit" class="btn btn-primary" style="flex:1;">Save Changes</button>
+                    <button type="button" id="deleteMeBtn" class="btn btn-danger">Delete Account</button>
+                </div>
+            </form>
+        </div>`;
+
+    try {
+        const me = await api('/api/me');
+        document.getElementById('meUsername').value = me.username || '';
+        document.getElementById('meEmail').value = me.email || '';
+        document.getElementById('meAbout').value = me.aboutMe || '';
+    } catch (err) {
+        console.error(err);
     }
 
-    isLoading = true;
-    const offset = (pageNum - 1) * LIMIT;
+    document.getElementById('profileForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = {
+            username: document.getElementById('meUsername').value,
+            email: document.getElementById('meEmail').value,
+            aboutMe: document.getElementById('meAbout').value
+        };
+        const pw = document.getElementById('mePassword').value;
+        if (pw) body.password = pw;
 
-    const cParams = selectedFilters.content.map(c => `content=${encodeURIComponent(c)}`).join('&');
-    const sParams = selectedFilters.safety.map(s => `safety=${encodeURIComponent(s)}`).join('&');
-    const sortParam = `sort=${selectedFilters.sort}`;
+        try {
+            const data = await api('/api/me', { method: 'PATCH', body });
+            alert('Profile updated successfully!');
+            state.user.username = data.username;
+            renderAuth();
+            document.getElementById('mePassword').value = '';
+        } catch (err) {
+            alert(err.message);
+        }
+    });
 
-    const filterQuery = [cParams, sParams, sortParam].filter(x => x !== '').join('&');
-
-    const url = twitterId
-        ? `/api/accounts/${twitterId}/posts?limit=${LIMIT}&offset=${offset}&${filterQuery}`
-        : `/api/posts?limit=${LIMIT}&offset=${offset}&${filterQuery}`;
-
-    const res = await fetch(url);
-    const posts = await res.json();
-
-    if (!pageCache[urlKey]) pageCache[urlKey] = {};
-    pageCache[urlKey].posts = posts;
-    pageCache[urlKey].scrollY = 0;
-
-    renderPosts(posts, pageNum, twitterId);
-    window.scrollTo(0, 0);
-    isLoading = false;
+    document.getElementById('deleteMeBtn').addEventListener('click', async () => {
+        if (!confirm('Are you completely sure you want to delete your account? This action cannot be undone.')) return;
+        if (prompt("Type 'DELETE' to confirm account termination:") !== 'DELETE') return alert('Account deletion cancelled.');
+        try {
+            await api('/api/me', { method: 'DELETE' });
+            alert('Account deleted.');
+            location.href = '/';
+        } catch (err) {
+            alert(err.message);
+        }
+    });
 }
 
-function renderPosts(posts, pageNum, twitterId) {
-    const gallery = document.getElementById('gallery');
-    gallery.innerHTML = '';
+// --- ADMIN PANEL ---
 
-    if (posts.length === 0) {
-        gallery.innerHTML = '<p style="padding: 20px;">No more posts available.</p>';
-    } else {
-        posts.forEach(post => {
-            // 1. Change card to a standard <div> rather than an <a> tag
-            const card = document.createElement('div');
-            card.className = 'post-card';
+function renderAdminView() {
+    if (!canExecute()) return navigateTo('/');
+    window.scrollTo(0, 0);
 
-            // 2. Adjust the event listener for the wrapper
-            card.addEventListener('click', function(e) {
-                // If they clicked a select, an internal link, or video controls, ignore the general card click
-                if (e.target.closest('select') || e.target.closest('a') || e.target.closest('video')) {
-                    return;
-                }
-                // Otherwise, treat a normal click anywhere else on the card as a navigation request
-                if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-                    navigateTo(`/post/${post.postId}`);
+    const runAdmin = async (method, url, body) => {
+        try {
+            const data = await api(url, { method, body });
+            alert(`Success: ${data.message || JSON.stringify(data)}`);
+        } catch (err) {
+            alert(`Error: ${err.message}`);
+        }
+    };
+
+    const val = (id) => document.getElementById(id).value;
+
+    const tasks = [
+        {
+            tags: 'add account new create',
+            title: 'Add Account',
+            html: `
+                <input type="text" id="addAccHandle" class="form-input" placeholder="Twitter Handle (no @)">
+                <input type="text" id="addAccArtist" class="form-input" placeholder="Artist Name">
+                <label class="admin-label"><input type="checkbox" id="addAccDownload" checked> Enable Downloads</label>
+                <select id="addAccSafety"><option value="" disabled selected>Safety Rating</option>${ratingOptions('Safety', 'Safe')}</select>
+                <button type="button" class="btn btn-primary" data-task-btn="addAccount">Submit</button>`,
+            action: () => runAdmin('POST', '/api/accounts', {
+                handle: val('addAccHandle'),
+                artist: val('addAccArtist'),
+                download: document.getElementById('addAccDownload').checked,
+                safety: val('addAccSafety')
+            })
+        },
+        {
+            tags: 'edit update modify account',
+            title: 'Edit Account',
+            html: `
+                <input type="text" id="editAccHandle" class="form-input" placeholder="Target Twitter Handle (Req)">
+                <input type="text" id="editAccDisplay" class="form-input" placeholder="New Display Name">
+                <select id="editAccStatus"><option value="">-- No Change (Account Status) --</option><option>Active</option><option>Deleted</option><option>Suspended</option></select>
+                <select id="editAccProtected"><option value="">-- No Change (Protected) --</option><option value="true">True</option><option value="false">False</option></select>
+                <select id="editAccDownload"><option value="">-- No Change (Download) --</option><option value="true">True</option><option value="false">False</option></select>
+                <select id="editAccSafety"><option value="">-- No Change (Safety) --</option>${ratingOptions('Safety', '')}</select>
+                <button type="button" class="btn btn-primary" data-task-btn="editAccount">Submit</button>`,
+            action: () => {
+                const handle = val('editAccHandle');
+                if (!handle) return alert('Target handle required.');
+                const body = {};
+                if (val('editAccDisplay')) body.displayName = val('editAccDisplay');
+                if (val('editAccStatus')) body.accountStatus = val('editAccStatus');
+                if (val('editAccProtected') !== '') body.isProtected = val('editAccProtected') === 'true';
+                if (val('editAccDownload') !== '') body.downloadStatus = val('editAccDownload') === 'true';
+                if (val('editAccSafety')) body.safetyRating = val('editAccSafety');
+                runAdmin('PATCH', `/api/accounts/${encodeURIComponent(handle)}`, body);
+            }
+        },
+        {
+            tags: 'delete remove account',
+            title: 'Delete Account',
+            html: `
+                <input type="text" id="delAccHandle" class="form-input" placeholder="Twitter Handle">
+                <button type="button" class="btn btn-primary" data-task-btn="delAccount">Submit</button>`,
+            action: () => runAdmin('DELETE', `/api/accounts/${encodeURIComponent(val('delAccHandle'))}`)
+        },
+        {
+            tags: 'add new alias name',
+            title: 'Add Alias',
+            html: `
+                <input type="text" id="aliasArtist" class="form-input" placeholder="Existing Artist Name">
+                <input type="text" id="aliasName" class="form-input" placeholder="New Alias Name">
+                <select id="aliasSafety">${ratingOptions('Safety', 'Safe')}</select>
+                <button type="button" class="btn btn-primary" data-task-btn="addAlias">Submit</button>`,
+            action: () => runAdmin('POST', `/api/artists/${encodeURIComponent(val('aliasArtist'))}/aliases`, {
+                aliasName: val('aliasName'),
+                safetyRating: val('aliasSafety')
+            })
+        },
+        {
+            tags: 'edit update modify artist description text',
+            title: 'Edit Artist Description',
+            html: `
+                <input type="text" id="descArtist" class="form-input" placeholder="Artist Name">
+                <textarea id="descText" class="form-input" rows="3" placeholder="New Description"></textarea>
+                <button type="button" class="btn btn-primary" data-task-btn="editDesc">Submit</button>`,
+            action: () => runAdmin('PATCH', `/api/artists/${encodeURIComponent(val('descArtist'))}`, {
+                description: val('descText')
+            })
+        },
+        {
+            tags: 'scrape fetch update download from post',
+            title: 'Scrape From Post',
+            html: `
+                <input type="text" id="scrapePostId" class="form-input" placeholder="Post ID (e.g. 1876543210)">
+                <button type="button" class="btn btn-primary" data-task-btn="scrape">Submit</button>`,
+            action: () => runAdmin('POST', '/api/tasks/scrape', { postId: val('scrapePostId') })
+        },
+        {
+            tags: 'download fetch specific post url',
+            title: 'Download Post',
+            html: `
+                <input type="text" id="dlPostUrl" class="form-input" placeholder="Post URL">
+                <select id="dlPostContent"><option value="" disabled selected>Content Rating</option>${ratingOptions('Content', '')}</select>
+                <select id="dlPostSafety"><option value="" disabled selected>Safety Rating</option>${ratingOptions('Safety', '')}</select>
+                <button type="button" class="btn btn-primary" data-task-btn="dlPost">Submit</button>`,
+            action: () => runAdmin('POST', '/api/tasks/download', {
+                url: val('dlPostUrl'),
+                contentRating: val('dlPostContent'),
+                safetyRating: val('dlPostSafety')
+            })
+        },
+        {
+            tags: 'bot api token generate revoke view user',
+            title: 'Manage Bot Tokens',
+            html: `
+                <input type="number" id="botTokenUserId" class="form-input" placeholder="User ID">
+                <div style="display:flex;gap:6px;">
+                    <button type="button" class="btn btn-primary" style="flex:1;" data-token-act="GET">View</button>
+                    <button type="button" class="btn btn-primary" style="flex:1;" data-token-act="POST">Generate</button>
+                    <button type="button" class="btn btn-danger" style="flex:1;" data-token-act="DELETE">Revoke</button>
+                </div>`
+        }
+    ];
+
+    app.innerHTML = `
+        <div class="page-container">
+            <div class="page-header">
+                <h1>Admin Control Panel</h1>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-primary" data-nav="/admin/keys">Manage Invite Keys &rarr;</button>
+                    <button type="button" class="btn btn-primary" data-nav="/admin/users">Manage Users &rarr;</button>
+                </div>
+            </div>
+            <input type="search" id="adminTaskFilter" class="form-input" style="max-width:400px;margin-bottom:20px;" placeholder="Filter admin tasks by name...">
+            <div class="admin-tasks" id="adminTasksContainer">
+                ${tasks.map((t) => `<div class="admin-card" data-tags="${t.tags}"><h3>${t.title}</h3>${t.html}</div>`).join('')}
+            </div>
+        </div>`;
+
+    const actionMap = {
+        addAccount: tasks[0].action,
+        editAccount: tasks[1].action,
+        delAccount: tasks[2].action,
+        addAlias: tasks[3].action,
+        editDesc: tasks[4].action,
+        scrape: tasks[5].action,
+        dlPost: tasks[6].action
+    };
+
+    document.getElementById('adminTaskFilter').addEventListener('input', (e) => {
+        const term = e.target.value.toLowerCase();
+        document.querySelectorAll('.admin-card').forEach((card) => {
+            card.classList.toggle('hidden', !card.dataset.tags.includes(term));
+        });
+    });
+
+    document.getElementById('adminTasksContainer').addEventListener('click', async (e) => {
+        const taskBtn = e.target.closest('[data-task-btn]');
+        if (taskBtn) return actionMap[taskBtn.dataset.taskBtn]?.();
+
+        const tokenBtn = e.target.closest('[data-token-act]');
+        if (!tokenBtn) return;
+        const userId = val('botTokenUserId');
+        if (!userId) return alert('Please enter a User ID.');
+        const act = tokenBtn.dataset.tokenAct;
+        if (act === 'POST' && !confirm(`Generate a new bot token for User ID ${userId}? Any existing token will be overwritten.`)) return;
+        if (act === 'DELETE' && !confirm(`Revoke the bot token for User ID ${userId}?`)) return;
+
+        try {
+            const data = await api(`/api/users/${encodeURIComponent(userId)}/token`, { method: act });
+            if (act === 'GET') prompt(`Active Bot Token for User ${userId}:`, data.token);
+            else if (act === 'POST') prompt(`New Bot Token generated for User ${userId}. Copy it now:`, data.token);
+            else alert(`Bot token revoked for User ${userId}.`);
+        } catch (err) {
+            alert(err.message);
+        }
+    });
+}
+
+// --- ADMIN KEYS ---
+
+const toEpoch = (dtVal) => dtVal ? Math.floor(new Date(dtVal).getTime() / 1000) : -1;
+const toLocalInput = (epoch) => {
+    if (epoch === -1) return '';
+    const d = new Date(epoch * 1000);
+    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+    return d.toISOString().slice(0, 16);
+};
+
+async function renderAdminKeysView(page) {
+    if (!canExecute()) return navigateTo('/');
+    window.scrollTo(0, 0);
+
+    app.innerHTML = `
+        <div class="page-container">
+            <div class="page-header">
+                <h1>Manage Invite Keys</h1>
+                <button type="button" class="btn" data-nav="/admin">&larr; Back to Admin</button>
+            </div>
+            <form id="newKeyForm" class="key-toolbar">
+                <strong>Create New Key:</strong>
+                <select id="newKeyRole" style="width:auto;">
+                    <option value="Read">Read Role</option>
+                    <option value="Write">Write Role</option>
+                    <option value="Execute">Execute Role</option>
+                </select>
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.85rem;">
+                    Max Uses: <input type="number" id="newKeyUses" class="form-input" style="width:90px;" value="-1">
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.85rem;">
+                    Expires: <input type="datetime-local" id="newKeyExpires" class="form-input" style="width:auto;">
+                </label>
+                <button type="submit" class="btn btn-primary">Generate</button>
+            </form>
+            <div class="table-wrap">
+                <table class="admin-table">
+                    <thead>
+                        <tr><th>Key</th><th>Role</th><th>Uses (Used / Max)</th><th>Expires (Local)</th><th>Creator</th><th>Created</th><th>Actions</th></tr>
+                    </thead>
+                    <tbody id="keysTableBody"><tr><td colspan="7">Loading keys...</td></tr></tbody>
+                </table>
+            </div>
+            <div id="keysPagination" class="pagination"></div>
+        </div>`;
+
+    document.getElementById('newKeyForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+            await api('/api/keys', {
+                method: 'POST',
+                body: {
+                    role: document.getElementById('newKeyRole').value,
+                    maxUses: parseInt(document.getElementById('newKeyUses').value, 10) || -1,
+                    expiresAt: toEpoch(document.getElementById('newKeyExpires').value)
                 }
             });
-
-            let mediaGrid = '';
-            for (let i = 0; i < post.media.length; i += 2) {
-                const rowMedia = post.media.slice(i, i + 2);
-                let rowHtml = '';
-
-                rowMedia.forEach((m) => {
-                    const localFilename = m.localPath.split(/[\\/]/).pop();
-                    const fullSrc = `/images/${m.contentRating}/${m.safetyRating}/${localFilename}`;
-                    const thumbSrc = `/api/media/${m.id}/thumbnail`;
-
-                    // 3. We wrap the <img> in its own <a> tag so users can still middle-click it.
-                    // We DO NOT wrap the selects. (And we don't wrap videos to prevent breaking their controls).
-                    rowHtml += `
-                        <div class="card-media-item">
-                            ${m.mediaType.includes('mp4') ?
-                        `<video src="${fullSrc}" controls></video>` :
-                        `<a href="/post/${post.postId}" style="display: block; width: 100%; height: 100%;" onclick="if(event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); navigateTo('/post/${post.postId}'); }">
-                                    <img src="${thumbSrc}" loading="lazy" />
-                                </a>`
-                    }
-                            <div class="card-overlay">
-                                ${canWrite() ? `
-                                    <select onchange="updateRating('${m.id}', 'media', 'Content', this.value)">
-                                        ${generateOptionsHtml('Content', m.contentRating)}
-                                    </select>
-                                    <select onchange="updateRating('${m.id}', 'media', 'Safety', this.value)" style="margin-left: 4px;">
-                                        ${generateOptionsHtml('Safety', m.safetyRating)}
-                                    </select>
-                                ` : `${m.contentRating} / ${m.safetyRating}`}
-                            </div>
-                        </div>`;
-                });
-                mediaGrid += `<div class="card-media-row">${rowHtml}</div>`;
-            }
-
-            // 4. We do the same inner wrap for the header/caption.
-            card.innerHTML = `
-                <div class="card-media-grid">${mediaGrid}</div>
-                <div class="card-footer">
-                    <a href="/post/${post.postId}" style="text-decoration: none; color: inherit; display: block;" onclick="if(event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); navigateTo('/post/${post.postId}'); }">
-                        <div class="card-header">
-                            <div class="card-author">${post.screenName}</div>
-                            <div class="card-date">${new Date(post.postDate * 1000).toLocaleDateString()}</div>
-                        </div>
-                        <div class="card-caption">${post.postText || ''}</div>
-                    </a>
-                    ${canWrite() ? `
-                        <div class="card-rating">
-                            <span>Post Rating:</span>
-                            <select onchange="updateRating('${post.postId}', 'post', 'Content', this.value)">
-                                ${generateOptionsHtml('Content', post.contentRating)}
-                            </select>
-                            <select onchange="updateRating('${post.postId}', 'post', 'Safety', this.value)">
-                                ${generateOptionsHtml('Safety', post.safetyRating)}
-                            </select>
-                        </div>
-                    ` : ''}
-                </div>`;
-            gallery.appendChild(card);
-        });
-    }
-
-    const paginationDiv = document.getElementById('pagination');
-    if (paginationDiv) {
-        let prevDisabled = pageNum <= 1 ? 'disabled' : '';
-        let nextDisabled = posts.length < LIMIT ? 'disabled' : '';
-        let pathPrefix = twitterId ? `/account/${twitterId}` : '/';
-        let prevPath = pathPrefix === '/' ? `/?page=${pageNum - 1}` : `${pathPrefix}?page=${pageNum - 1}`;
-        let nextPath = pathPrefix === '/' ? `/?page=${pageNum + 1}` : `${pathPrefix}?page=${pageNum + 1}`;
-
-        paginationDiv.innerHTML = `
-            <button class="page-btn" ${prevDisabled} onclick="navigateTo('${prevPath}')">Previous Page</button>
-            <span class="pagination-text">Page ${pageNum}</span>
-            <button class="page-btn" ${nextDisabled} onclick="navigateTo('${nextPath}')">Next Page</button>
-        `;
-    }
-}
-
-// --- FILTERS & SORTING ---
-
-function populateFilterMenu() {
-    const filterDropdown = document.getElementById('filterDropdown');
-    if (!filterDropdown) return;
-
-    let html = `<div class="filter-group">
-        <h4>Sort By</h4>
-        <select id="sortSelect" style="width: 100%; background: #111; color: #fff; border: 1px solid #333; padding: 6px; border-radius: 4px;">
-            <option value="newest" ${selectedFilters.sort === 'newest' ? 'selected' : ''}>Newest First</option>
-            <option value="oldest" ${selectedFilters.sort === 'oldest' ? 'selected' : ''}>Oldest First</option>
-            <option value="random" ${selectedFilters.sort === 'random' ? 'selected' : ''}>Randomize</option>
-        </select>
-    </div>
-    <div class="filter-group">
-        <h4>Content Ratings</h4>
-        <small style="color:var(--text-muted); display:block; margin-bottom: 6px;">Leave all unchecked for ANY</small>
-    `;
-
-    validRatings.content.forEach(r => {
-        const checked = selectedFilters.content.includes(r) ? 'checked' : '';
-        html += `<label class="filter-label"><input type="checkbox" class="content-filter" value="${r}" ${checked}> ${r}</label>`;
+            navigateTo('/admin/keys?page=1');
+        } catch (err) {
+            alert(err.message);
+        }
     });
 
-    html += `</div><div class="filter-group">
-        <h4>Safety Ratings</h4>
-        <small style="color:var(--text-muted); display:block; margin-bottom: 6px;">Leave all unchecked for ANY</small>
-    `;
-
-    validRatings.safety.forEach(r => {
-        const checked = selectedFilters.safety.includes(r) ? 'checked' : '';
-        html += `<label class="filter-label"><input type="checkbox" class="safety-filter" value="${r}" ${checked}> ${r}</label>`;
-    });
-
-    html += `</div>
-    <button class="btn btn-primary" style="width: 100%;" onclick="applyFilters()">Apply Filters</button>`;
-
-    filterDropdown.innerHTML = html;
+    await loadAdminKeys(page);
 }
 
-function toggleFilters() {
-    document.getElementById('filterDropdown').classList.toggle('hidden');
-}
+async function loadAdminKeys(page) {
+    const tbody = document.getElementById('keysTableBody');
+    try {
+        const keys = await api(`/api/keys?page=${page}`);
+        tbody.innerHTML = keys.length ? keys.map((k) => `
+            <tr data-key-id="${k.id}">
+                <td style="font-family:monospace;font-size:1.05rem;color:var(--primary);">${esc(k.inviteKey)}</td>
+                <td>
+                    <select class="k-role" style="min-width:95px;">
+                        ${['Read', 'Write', 'Execute'].map((r) => `<option value="${r}" ${k.grantRole === r ? 'selected' : ''}>${r}</option>`).join('')}
+                    </select>
+                </td>
+                <td>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        <span style="white-space:nowrap;">${k.timesUsed} /</span>
+                        <input type="number" class="form-input k-uses" style="width:72px;" value="${k.maxUses}">
+                    </div>
+                </td>
+                <td><input type="datetime-local" class="form-input k-expires" value="${toLocalInput(k.expiresAt)}"></td>
+                <td class="muted">${k.createdByUserId === 0 ? 'System' : esc(k.createdByUserId)}</td>
+                <td class="muted" style="font-size:0.82rem;">${new Date(k.creationDate * 1000).toLocaleString()}</td>
+                <td>
+                    <div style="display:flex;flex-direction:column;gap:4px;">
+                        <button type="button" class="btn btn-success k-save">Save</button>
+                        <button type="button" class="btn btn-danger k-del">Delete</button>
+                    </div>
+                </td>
+            </tr>`).join('') : '<tr><td colspan="7" style="text-align:center;">No keys found on this page.</td></tr>';
 
-function applyFilters() {
-    const sortSelect = document.getElementById('sortSelect');
-    const cBoxes = document.querySelectorAll('.content-filter:checked');
-    const sBoxes = document.querySelectorAll('.safety-filter:checked');
-
-    selectedFilters.sort = sortSelect.value;
-    selectedFilters.content = Array.from(cBoxes).map(cb => cb.value);
-    selectedFilters.safety = Array.from(sBoxes).map(cb => cb.value);
-
-    localStorage.setItem('sandstar_filters', JSON.stringify(selectedFilters));
-
-    pageCache = {};
-    toggleFilters();
-    router();
-}
-
-// --- HELPERS ---
-
-function generateOptionsHtml(ratingType, currentValue) {
-    const options = ratingType === 'Content' ? validRatings.content : validRatings.safety;
-    const selectableOptions = options.filter(opt => opt !== 'Waiting');
-    if (currentValue === 'Waiting' && !selectableOptions.includes('Waiting')) {
-        selectableOptions.unshift('Waiting');
-    }
-    return selectableOptions.map(opt => `<option value="${opt}" ${currentValue === opt ? 'selected' : ''}>${opt}</option>`).join('');
-}
-
-function renderRatingControls(id, type, currentContent, currentSafety) {
-    if (!canWrite()) return `<div class="controls">Content: ${currentContent}&nbsp; Safety: ${currentSafety}</div>`;
-    return `
-        <div class="controls">
-            Content: <select onchange="updateRating('${id}', '${type}', 'Content', this.value)">
-                ${generateOptionsHtml('Content', currentContent)}
-            </select>
-            Safety: <select onchange="updateRating('${id}', '${type}', 'Safety', this.value)">
-                ${generateOptionsHtml('Safety', currentSafety)}
-            </select>
-        </div>`;
-}
-
-async function updateCaption(mediaId) {
-    const captionText = document.getElementById('caption-input').value;
-
-    const res = await fetch(`/api/media/${mediaId}`, {
-        method: 'PATCH',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ caption: captionText })
-    });
-
-    const data = await res.json();
-    if (data.success) {
-        alert("Caption updated!");
-    } else {
-        alert("Failed to update caption: " + (data.error || "Are you logged in?"));
-    }
-}
-
-async function updateRating(id, targetType, ratingType, value) {
-    const endpoint = targetType === 'post' ? `/api/posts/${id}` : `/api/media/${id}`;
-
-    const body = {};
-    if (ratingType === 'Content') body.contentRating = value;
-    if (ratingType === 'Safety') body.safetyRating = value;
-
-    await fetch(endpoint, {
-        method: 'PATCH',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
-    });
-
-    Object.values(pageCache).forEach(pageData => {
-        if (pageData.posts) {
-            pageData.posts.forEach(p => {
-                if (targetType === 'post' && p.postId == id) {
-                    if (ratingType === 'Content') p.contentRating = value;
-                    if (ratingType === 'Safety') p.safetyRating = value;
-                }
-                if (targetType === 'media') {
-                    p.media.forEach(m => {
-                        if (m.id == id) {
-                            if (ratingType === 'Content') m.contentRating = value;
-                            if (ratingType === 'Safety') m.safetyRating = value;
+        tbody.onclick = async (e) => {
+            const row = e.target.closest('tr[data-key-id]');
+            if (!row) return;
+            const id = row.dataset.keyId;
+            if (e.target.classList.contains('k-save')) {
+                try {
+                    await api(`/api/keys/${id}`, {
+                        method: 'PATCH',
+                        body: {
+                            role: row.querySelector('.k-role').value,
+                            maxUses: parseInt(row.querySelector('.k-uses').value, 10),
+                            expiresAt: toEpoch(row.querySelector('.k-expires').value)
                         }
                     });
-                }
-            });
-        }
-    });
-}
+                    loadAdminKeys(page);
+                } catch (err) { alert(err.message); }
+            } else if (e.target.classList.contains('k-del')) {
+                if (!confirm('Are you sure you want to permanently delete this key?')) return;
+                try {
+                    await api(`/api/keys/${id}`, { method: 'DELETE' });
+                    loadAdminKeys(page);
+                } catch (err) { alert(err.message); }
+            }
+        };
 
-function navigateTo(url) {
-    saveScrollState();
-    window.history.pushState({}, "", url);
-    currentUrlKey = window.location.pathname + window.location.search;
-    router();
-}
-
-async function navigateToArtistById(artistId) {
-    try {
-        const res = await fetch(`/api/artists/${artistId}`);
-        const data = await res.json();
-        if (data && data.name) {
-            navigateTo(`/artist/${encodeURIComponent(data.name)}`);
-        } else {
-            alert("Artist not found.");
-        }
-    } catch (e) {
-        console.error("Failed to route to artist", e);
+        document.getElementById('keysPagination').innerHTML = `
+            <button type="button" class="page-btn" ${page <= 1 ? 'disabled' : ''} data-nav="/admin/keys?page=${page - 1}">Previous</button>
+            <span class="pagination-text">Page ${page}</span>
+            <button type="button" class="page-btn" ${keys.length < ADMIN_LIMIT ? 'disabled' : ''} data-nav="/admin/keys?page=${page + 1}">Next</button>
+        `;
+    } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="7">Failed to fetch keys: ${esc(err.message)}</td></tr>`;
     }
 }
 
-// --- SEARCH ENGINE ---
+// --- ADMIN USERS ---
+
+async function renderAdminUsersView(page) {
+    if (!canExecute()) return navigateTo('/');
+    window.scrollTo(0, 0);
+
+    app.innerHTML = `
+        <div class="page-container">
+            <div class="page-header">
+                <h1>Manage Users</h1>
+                <button type="button" class="btn" data-nav="/admin">&larr; Back to Admin</button>
+            </div>
+            <div class="table-wrap">
+                <table class="admin-table">
+                    <thead>
+                        <tr><th>ID / Username</th><th>Role</th><th>Banned</th><th>Admin Note</th><th>Joined (Key Used)</th><th>Actions</th></tr>
+                    </thead>
+                    <tbody id="usersTableBody"><tr><td colspan="6">Loading users...</td></tr></tbody>
+                </table>
+            </div>
+            <div id="usersPagination" class="pagination"></div>
+        </div>`;
+
+    await loadAdminUsers(page);
+}
+
+async function loadAdminUsers(page) {
+    const tbody = document.getElementById('usersTableBody');
+    try {
+        const users = await api(`/api/users?page=${page}`);
+        tbody.innerHTML = users.length ? users.map((u) => `
+            <tr data-user-id="${u.id}">
+                <td>
+                    <strong class="text-primary">${esc(u.username)}</strong><br>
+                    <small class="muted">ID: ${esc(u.id)}</small>
+                </td>
+                <td>
+                    <select class="u-role" style="min-width:95px;">
+                        ${['Read', 'Write', 'Execute'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${r}</option>`).join('')}
+                    </select>
+                </td>
+                <td>
+                    <select class="u-banned" style="min-width:85px;background:${u.banned ? '#421111' : 'var(--input)'};">
+                        <option value="false" ${!u.banned ? 'selected' : ''}>False</option>
+                        <option value="true" ${u.banned ? 'selected' : ''}>TRUE</option>
+                    </select>
+                </td>
+                <td><input type="text" class="form-input u-note" style="min-width:150px;" value="${esc(u.note)}" placeholder="Internal note..."></td>
+                <td style="font-size:0.85rem;">
+                    ${new Date(u.creationDate).toLocaleDateString()}
+                    ${u.inviteKeyUsed ? `<br><small class="muted">Key: ${esc(u.inviteKeyUsed)}</small>` : ''}
+                </td>
+                <td><button type="button" class="btn btn-success btn-block u-save">Save</button></td>
+            </tr>`).join('') : '<tr><td colspan="6" style="text-align:center;">No users found.</td></tr>';
+
+        tbody.onclick = async (e) => {
+            if (!e.target.classList.contains('u-save')) return;
+            const row = e.target.closest('tr[data-user-id]');
+            const id = Number(row.dataset.userId);
+            const role = row.querySelector('.u-role').value;
+            const banned = row.querySelector('.u-banned').value === 'true';
+            const note = row.querySelector('.u-note').value;
+
+            if (state.user.id && id === state.user.id && role !== 'Execute') {
+                if (!confirm('WARNING: You are about to remove your own Execute permissions! Are you sure?')) return;
+            }
+
+            try {
+                await api(`/api/users/${id}`, { method: 'PATCH', body: { role, banned, note } });
+                e.target.textContent = 'Saved!';
+                setTimeout(() => loadAdminUsers(page), 700);
+            } catch (err) {
+                alert(err.message);
+            }
+        };
+
+        document.getElementById('usersPagination').innerHTML = `
+            <button type="button" class="page-btn" ${page <= 1 ? 'disabled' : ''} data-nav="/admin/users?page=${page - 1}">Previous</button>
+            <span class="pagination-text">Page ${page}</span>
+            <button type="button" class="page-btn" ${users.length < ADMIN_LIMIT ? 'disabled' : ''} data-nav="/admin/users?page=${page + 1}">Next</button>
+        `;
+    } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="6">Failed to fetch users: ${esc(err.message)}</td></tr>`;
+    }
+}
+
+// --- SEARCH & REVERSE IMAGE SEARCH ---
 
 searchBar.addEventListener('input', () => {
-    clearTimeout(searchTimeout);
-    const query = searchBar.value.trim();
-    if (query.length < 2) {
-        searchResults.classList.add('hidden');
-        return;
-    }
-    searchTimeout = setTimeout(() => performSearch(query), 300);
+    clearTimeout(state.searchTimer);
+    const q = searchBar.value.trim();
+    if (q.length < 2) return searchResults.classList.add('hidden');
+    state.searchTimer = setTimeout(async () => {
+        try {
+            const [artists, accounts] = await Promise.all([
+                api(`/api/artists?q=${encodeURIComponent(q)}`),
+                api(`/api/accounts?q=${encodeURIComponent(q)}`)
+            ]);
+            if (!artists.length && !accounts.length) {
+                searchResults.innerHTML = '<div class="search-item">No results found</div>';
+            } else {
+                searchResults.innerHTML = `
+                    ${artists.length ? `<div class="search-header">Artists</div>${artists.map((a) => `
+                        <div class="search-item" data-search-nav="/artist/${encodeURIComponent(a.name)}">${esc(a.name)}</div>`).join('')}` : ''}
+                    ${accounts.length ? `<div class="search-header">Accounts</div>${accounts.map((a) => `
+                        <div class="search-item" data-search-nav="/account/${encodeURIComponent(a.twitterId)}">
+                            <div>@${esc(a.screenName)}</div><small>${esc(a.displayName)}</small>
+                        </div>`).join('')}` : ''}
+                `;
+            }
+            searchResults.classList.remove('hidden');
+        } catch (err) {
+            console.error('Search failed', err);
+        }
+    }, 300);
 });
-
-async function performSearch(query) {
-    try {
-        const [artistRes, accountRes] = await Promise.all([
-            fetch(`/api/artists?q=${encodeURIComponent(query)}`),
-            fetch(`/api/accounts?q=${encodeURIComponent(query)}`)
-        ]);
-        renderSearchResults(await artistRes.json(), await accountRes.json());
-    } catch (err) {
-        console.error("Search failed", err);
-    }
-}
-
-function renderSearchResults(artists, accounts) {
-    searchResults.innerHTML = '';
-
-    if (artists.length === 0 && accounts.length === 0) {
-        const div = document.createElement('div');
-        div.className = 'search-item';
-        div.innerText = 'No results found';
-        searchResults.appendChild(div);
-        searchResults.classList.remove('hidden');
-        return;
-    }
-
-    if (artists.length > 0) {
-        const header = document.createElement('div');
-        header.className = 'search-header';
-        header.innerText = 'Artists';
-        searchResults.appendChild(header);
-
-        artists.forEach(artist => {
-            const div = document.createElement('div');
-            div.className = 'search-item';
-            div.innerText = artist.name;
-            div.onclick = () => { navigateTo(`/artist/${encodeURIComponent(artist.name)}`); closeSearch(); };
-            searchResults.appendChild(div);
-        });
-    }
-
-    if (accounts.length > 0) {
-        const header = document.createElement('div');
-        header.className = 'search-header';
-        header.innerText = 'Accounts';
-        searchResults.appendChild(header);
-
-        accounts.forEach(acc => {
-            const div = document.createElement('div');
-            div.className = 'search-item';
-            div.innerHTML = `<div>@${acc.screenName}</div><small>${acc.displayName}</small>`;
-            div.onclick = () => { navigateTo(`/account/${acc.twitterId}`); closeSearch(); };
-            searchResults.appendChild(div);
-        });
-    }
-
-    searchResults.classList.remove('hidden');
-}
-
-function closeSearch() {
-    searchResults.classList.add('hidden');
-    searchBar.value = '';
-}
 
 imageSearchInput.addEventListener('change', async (e) => {
     const file = e.target.files[0];
+    imageSearchInput.value = '';
     if (!file) return;
 
-    // Ask user for strictness or use a default
-    const threshold = prompt("Enter similarity threshold (0-10). 0 is exact, 10 is loose.", "5") || "5";
-
+    const threshold = prompt('Enter similarity threshold (0-10). 0 is exact, 10 is loose.', '5') || '5';
     const formData = new FormData();
     formData.append('image', file);
 
-    app.innerHTML = '<div class="page-container"><h1>Search Results</h1><div class="gallery" id="gallery"></div></div>';
-
+    app.innerHTML = '<div class="page-container"><h1>Search Results</h1><div class="gallery" id="gallery"><p style="padding:14px;">Searching...</p></div></div>';
     try {
-        const res = await fetch(`/api/search/image?threshold=${threshold}`, {
-            method: 'POST',
-            body: formData
-        });
-        const matches = await res.json();
-
-        renderImageSearchResults(matches);
+        const matches = await api(`/api/search/image?threshold=${encodeURIComponent(threshold)}`, { method: 'POST', raw: formData });
+        const gallery = document.getElementById('gallery');
+        gallery.innerHTML = matches.length ? matches.map(({ media: m, distance }) => `
+            <a href="/post/${esc(m.postId)}" data-nav="/post/${esc(m.postId)}" class="post-card">
+                <div class="card-media-grid">
+                    <div class="card-media-item">
+                        <img src="${thumbSrc(m)}" loading="lazy" alt="">
+                        <div class="card-overlay">Match Distance: ${esc(distance)}</div>
+                    </div>
+                </div>
+                <div class="card-footer">
+                    <small class="card-date">Media ID: ${esc(m.id)}</small>
+                    <small class="card-date">Rating: ${esc(m.contentRating)} / ${esc(m.safetyRating)}</small>
+                </div>
+            </a>`).join('') : '<p style="padding:14px;">No similar images found within that threshold.</p>';
     } catch (err) {
-        alert("Search failed: " + err);
+        alert(`Search failed: ${err.message}`);
     }
-
-    // Reset input
-    imageSearchInput.value = '';
 });
 
-function renderImageSearchResults(matches) {
-    const gallery = document.getElementById('gallery');
-    if (matches.length === 0) {
-        gallery.innerHTML = '<p>No similar images found within that threshold.</p>';
+// --- GLOBAL EVENT DELEGATION ---
+
+document.addEventListener('click', async (e) => {
+    // Modal controls
+    if (e.target.id === 'openAuthBtn') return openAuthModal('login');
+    if (e.target.id === 'closeAuthBtn' || e.target === authModal) return closeAuthModal();
+    if (e.target.id === 'toRegisterLink') { e.preventDefault(); return openAuthModal('register'); }
+    if (e.target.id === 'toLoginLink') { e.preventDefault(); return openAuthModal('login'); }
+    if (e.target.id === 'logoutBtn') {
+        await api('/api/logout', { method: 'POST' }).catch(() => {});
+        location.href = '/';
         return;
     }
 
-    gallery.innerHTML = '';
-    matches.forEach(match => {
-        const m = match.media;
-        const dist = match.distance;
-
-        const card = document.createElement('a');
-        card.className = 'post-card';
-        card.href = `/post/${m.postId}`;
-
-        const filename = m.localPath.split(/[\\/]/).pop();
-        const thumbSrc = `/api/media/${m.id}/thumbnail`;
-
-        card.innerHTML = `
-            <div class="card-media-grid">
-                <div class="card-media-item">
-                    <img src="${thumbSrc}" loading="lazy">
-                    <div class="card-overlay">Match Distance: ${dist}</div>
-                </div>
-            </div>
-            <div class="card-footer">
-                <small class="card-date">Media ID: ${m.id}</small><br>
-                <small class="card-date">Rating: ${m.contentRating} / ${m.safetyRating}</small>
-            </div>
-        `;
-        gallery.appendChild(card);
-    });
-}
-
-document.addEventListener('click', (e) => {
-    if (!searchBar.contains(e.target) && !searchResults.contains(e.target)) {
-        searchResults.classList.add('hidden');
+    // Header actions
+    if (e.target.id === 'imgSearchBtn') return imageSearchInput.click();
+    if (e.target.id === 'filterBtn') return filterDropdown.classList.toggle('hidden');
+    if (e.target.id === 'applyFiltersBtn') {
+        state.filters = {
+            sort: document.getElementById('sortSelect').value,
+            content: [...document.querySelectorAll('.content-filter:checked')].map((c) => c.value),
+            safety: [...document.querySelectorAll('.safety-filter:checked')].map((c) => c.value)
+        };
+        localStorage.setItem('sandstar_filters', JSON.stringify(state.filters));
+        state.pageCache = {};
+        filterDropdown.classList.add('hidden');
+        return router();
     }
-    const filterBtn = document.getElementById('filterBtn');
-    const filterDropdown = document.getElementById('filterDropdown');
-    if (filterBtn && filterDropdown) {
-        if (!filterBtn.contains(e.target) && !filterDropdown.contains(e.target)) {
-            filterDropdown.classList.add('hidden');
-        }
+
+    // Search result navigation
+    const searchItem = e.target.closest('[data-search-nav]');
+    if (searchItem) {
+        searchResults.classList.add('hidden');
+        searchBar.value = '';
+        return navigateTo(searchItem.dataset.searchNav);
+    }
+
+    // Close dropdowns on outside click
+    if (!e.target.closest('.search-wrap')) searchResults.classList.add('hidden');
+    if (!e.target.closest('.dropdown-wrap')) filterDropdown.classList.add('hidden');
+
+    // SPA links & buttons
+    const navEl = e.target.closest('[data-nav]');
+    if (navEl && (navEl.tagName !== 'A' || isPlainClick(e))) {
+        e.preventDefault();
+        return navigateTo(navEl.dataset.nav);
+    }
+
+    // Post card click (ignore selects, links, videos)
+    const card = e.target.closest('[data-card-nav]');
+    if (card && !e.target.closest('select, a, video') && isPlainClick(e)) {
+        navigateTo(card.dataset.cardNav);
     }
 });
 
-window.onpopstate = () => {
-    saveScrollState();
-    currentUrlKey = window.location.pathname + window.location.search;
+document.addEventListener('change', (e) => {
+    const sel = e.target.closest('.rating-select');
+    if (sel) updateRating(sel.dataset.id, sel.dataset.target, sel.dataset.kind, sel.value);
+});
+
+window.addEventListener('popstate', () => {
+    saveScroll();
+    state.urlKey = location.pathname + location.search;
     router();
-};
+});
 
-// --- INITIALIZE APP ---
+// --- INIT ---
+
 async function initApp() {
-    try {
-        // 1. Check user login status automatically
-        const userRes = await fetch('/api/auth/me');
-        if (userRes.ok) {
-            const userData = await userRes.json();
-            if (userData.success) {
-                currentUser = { loggedIn: true, username: userData.username, role: userData.role };
-            }
-        }
+    const [userData, configData] = await Promise.all([
+        api('/api/auth/me').catch(() => null),
+        api('/api/config').catch(() => null)
+    ]);
 
-        // 2. Load Configs
-        const res = await fetch('/api/config');
-        if (res.ok) {
-            const data = await res.json();
-            validRatings.content = [...data.content, "Waiting"];
-            validRatings.safety = [...data.safety, "Waiting"];
-        }
-    } catch (err) {
-        console.error("Failed to load init endpoints", err);
+    if (userData?.success) {
+        state.user = { loggedIn: true, id: userData.id ?? null, username: userData.username, role: userData.role };
+    }
+    if (configData) {
+        state.ratings.content = [...configData.content, 'Waiting'];
+        state.ratings.safety = [...configData.safety, 'Waiting'];
     }
 
-    // 3. Set up filters
-    const savedFilters = localStorage.getItem('sandstar_filters');
-    if (savedFilters) {
-        try {
-            const parsed = JSON.parse(savedFilters);
-            selectedFilters = { ...selectedFilters, ...parsed };
-        } catch(e) {}
-    } else {
-        if (canExecute()) {
-            selectedFilters.content = [];
-            selectedFilters.safety = [];
-        } else {
-            selectedFilters.content = ['KF'];
-            selectedFilters.safety = ['Safe'];
-        }
+    try {
+        const saved = JSON.parse(localStorage.getItem('sandstar_filters') || 'null');
+        state.filters = saved
+            ? { ...state.filters, ...saved }
+            : canExecute() ? { content: [], safety: [], sort: 'newest' } : { content: ['KF'], safety: ['Safe'], sort: 'newest' };
+    } catch {
+        state.filters = canExecute() ? { content: [], safety: [], sort: 'newest' } : { content: ['KF'], safety: ['Safe'], sort: 'newest' };
     }
 
     renderAuth();
-    populateFilterMenu();
+    renderFilterMenu();
     router();
 }
 
-// Start app
 initApp();
