@@ -49,6 +49,7 @@ public class Main {
 
         config = Config.read();
         config.ensureDirectories(); //create download directories if they do not exist.
+        writeQueue = new WriteQueue(); //global write queue that prevents any locked database issues
 
         if (config.scrapingEnabled) {
             //start twitter-scraper-java
@@ -74,7 +75,6 @@ public class Main {
             WebServer.start();
         }
 
-        writeQueue = new WriteQueue(); //global write queue that prevents any locked database issues
         scrapeService = new ScrapeService(); //service that runs scrapes for new content every 2 hours.
         if (config.scrapingEnabled) {
             scrapeService.start();

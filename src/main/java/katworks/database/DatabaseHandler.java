@@ -3,7 +3,6 @@ package katworks.database;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import katworks.impl.*;
-import net.dv8tion.jda.api.entities.User;
 import org.sqlite.SQLiteConfig;
 
 import java.nio.file.Files;
@@ -38,6 +37,7 @@ public class DatabaseHandler {
         sqliteConfig.setBusyTimeout(5000);
         sqliteConfig.setJournalMode(SQLiteConfig.JournalMode.WAL);
         sqliteConfig.setSynchronous(SQLiteConfig.SynchronousMode.NORMAL);
+        sqliteConfig.enforceForeignKeys(true);
         hkConfig.setDataSourceProperties(sqliteConfig.toProperties());
 
         dataSource = new HikariDataSource(hkConfig);
@@ -1395,7 +1395,7 @@ public class DatabaseHandler {
                     long expiresAt = rs.getLong("expires_at");
 
                     if (maxUses != -1 && timesUsed >= maxUses) return "Error: Invite key has no uses left.";
-                    if (expiresAt != -1 && System.currentTimeMillis() > expiresAt) return "Error: Invite key has expired.";
+                    if (expiresAt != -1 && Instant.now().getEpochSecond() > expiresAt) return "Error: Invite key has expired.";
 
                     assignedRole = rs.getString("grant_role");
 

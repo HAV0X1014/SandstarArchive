@@ -17,16 +17,9 @@ import java.time.Instant;
 import java.util.*;
 import java.util.stream.Collectors;
 
+import static katworks.web.WebServer.escapeHtml;
+
 public class WebEmbed {
-    //html sanitization helper
-    private static String escapeHtml(String text) {
-        if (text == null) return "";
-        return text.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\"", "&quot;")
-                .replace("'", "&#39;");
-    }
     //image location helper
     private static String getMediaUrl(String host, TwitterMedia m) {
         try {
@@ -365,7 +358,7 @@ public class WebEmbed {
 
         //shitfuck discord component embed
         og.append("<script id=\"discord:component-embed\" type=\"application/json\">\n");
-        JSONObject object = new JSONObject().put("component",new JSONObject().put("type",17).put("accent_color",1942002).put("components", new JSONArray().put(new JSONObject().put("type",10).put("content","## [" + artistDetails.name + "](" + ctx.scheme() + "://" + ctx.host() + "/artist/" + artistDetails.name + ")\n" + desc)).put(new JSONObject().put("type",14).put("divider",true).put("spacing",1)).put(new JSONObject().put("type",10).put("content",accountsString + "\n"))));
+        JSONObject object = new JSONObject().put("component",new JSONObject().put("type",17).put("accent_color",1942002).put("components", new JSONArray().put(new JSONObject().put("type",10).put("content","## [" + artistDetails.name + "](" + ctx.scheme() + "://" + ctx.host() + "/artist/" + artistDetails.name.replace(" ","%20") + ")\n" + desc)).put(new JSONObject().put("type",14).put("divider",true).put("spacing",1)).put(new JSONObject().put("type",10).put("content",accountsString + "\n"))));
         og.append(object.toString(1));
         og.append("</script>");
         html = html.replace("</head>", og.toString() + "</head>");

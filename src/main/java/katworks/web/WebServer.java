@@ -49,6 +49,16 @@ public class WebServer {
 
     private static final ScheduledExecutorService ratingScheduler = Executors.newSingleThreadScheduledExecutor();
 
+    //html sanitization helper
+    public static String escapeHtml(String text) {
+        if (text == null) return "";
+        return text.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+
     private static String generateSessionToken() {
         byte[] randomBytes = new byte[32];
         secureRandom.nextBytes(randomBytes);
@@ -226,7 +236,15 @@ public class WebServer {
                 ctx.json(DatabaseHandler.getGlobalPostsPaged(limit, offset, contentFilters, safetyFilters, sort));
             });
 
-            figgy.routes.get("/api/posts/{id}", ctx -> ctx.json(DatabaseHandler.getPostDetails(ctx.pathParam("id"))));
+            figgy.routes.get("/api/posts/{id}", ctx -> {
+                TwitterPost post = DatabaseHandler.getPostDetails(ctx.pathParam("id"));
+                if (post != null) {
+                    ctx.json(post);
+                } else {
+                    //TODO: make all not found content return 404
+                    ctx.status(404).result("Not found.");
+                }
+            });
 
             figgy.routes.get("/api/accounts", ctx -> {
                 String q = ctx.queryParam("q");
@@ -516,7 +534,7 @@ public class WebServer {
                 if (res.equals("Success")) {
                     // Force re-login if password or user data was updated to keep details accurate
                     String sessionId = ctx.cookie("SESSION_ID");
-                    if (sessionId != null) {
+                    if (req.get("password") != null && sessionId != null) {
                         DatabaseHandler.deleteSession(sessionId);
                     }
                     ctx.header("Set-Cookie", "SESSION_ID=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict");
